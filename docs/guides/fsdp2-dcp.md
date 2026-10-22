@@ -76,7 +76,7 @@ fully_shard(transformer, mesh=self.mesh)       # the root: embedders, norms, out
 self.transformer.set_requires_gradient_sync(is_sync_step)  # recurses into every unit
 ```
 
-With sync off, gradients accumulate unsharded on each rank without communication. The backward of the last microbatch reduce-scatters and all-reduces them. Every rank passes the same value ([distributed](../training/distributed.md)). `clip_grad_norm_` on DTensor gradients reduces the norm across the mesh.
+With sync off, gradients accumulate unsharded on each rank without communication. The backward of the last microbatch reduce-scatters and all-reduces them. Every rank passes the same value ([distributed](../training/distributed.md)). The gradient norm of `optimizer_step` (`get_total_norm` on DTensor gradients, then `full_tensor()`) reduces across the mesh.
 
 ### Mixed Precision
 

@@ -219,21 +219,24 @@ for train_items in self._build_train_plan(rows):  # one list per inner epoch
         loss = self._loss_batched(update.items, rows, advantages)  # mean over the microbatch
         (loss * update.loss_scale).backward()  # len(micro) / len(chunk): sums to 1 over the chunk
         if update.is_sync_step:
-            optimizer_step(self.model, self._optimizer, self._scheduler, self.clip_grad_norm)
+            self._optimizer_step()  # optimizer_step; queues its train/grad_norm, train/lr
             self._current_step += 1
-            self.flush_aggregated_metrics(self._current_step)  # train/* from LossOutput.metrics
+            self.flush_aggregated_metrics(self._current_step)  # those + train/* from LossOutput.metrics
 
 # SftTrainer: every microbatch weighs 1 / grad_acc_steps; inside it, the mean over real rows
 loss = sum(per_row_loss * (0.0 if is_padding(row) else 1.0)) / max(1, real_rows)  # padding forwards, weighs nothing
 (loss / self.grad_acc_steps).backward()
 
-def optimizer_step(model, optimizer, scheduler, clip_grad_norm):
+def optimizer_step(model, optimizer, scheduler, clip_grad_norm) -> dict[str, float]:
+    lr = scheduler.get_last_lr()[0]  # the rate this step applies
+    grad_norm = get_total_norm(grads)  # DTensor: .full_tensor() reduces the shards' norms
     if clip_grad_norm > 0.0:
-        torch.nn.utils.clip_grad_norm_(model.transformer.parameters(), clip_grad_norm)
+        clip_grads_with_norm_(params, clip_grad_norm, grad_norm)
     optimizer.step()
     model.update_variants("step")  # EMAs with every: "step"
     scheduler.step()
     optimizer.zero_grad()
+    return {"train/grad_norm": grad_norm.item(), "train/lr": lr}
 ```
 
 ### RL Epoch and Hooks

@@ -139,8 +139,8 @@ Both carry the optimizer step at which the batch's training starts, the step its
 
 | Name | Logged by | Notes |
 |---|---|---|
-| `train/loss`, `train/lr` | SFT, after each optimizer step | |
-| `train/<metric>` | RL, `flush_aggregated_metrics` after each optimizer step | GRPO: `loss`, `policy_loss`, `ratio_mean`, `approx_kl`, `clipfrac`, `kl_loss`; endpoint trainers: the objective's `LossOutput.metrics` |
+| `train/loss`, `train/lr`, `train/grad_norm` | SFT, after each optimizer step | `lr`: the rate the step applied; `grad_norm`: total norm before clipping |
+| `train/<metric>` | RL, `flush_aggregated_metrics` after each optimizer step | all RL trainers: `lr`, `grad_norm` as in SFT; GRPO: `loss`, `policy_loss`, `ratio_mean`, `approx_kl`, `clipfrac`, `kl_loss`; endpoint trainers: the objective's `LossOutput.metrics` |
 | `rollout/reward_mean`, `rollout/reward_std`, `rollout/reward_group_std`, `rollout/adv_abs_mean` | `_compute_advantages` | over all ranks' rollouts; reward = Σ `_reward_weights()` × `row["reward"]`; `group_std`: mean over prompts of the within-prompt std |
 | `rollout/raw/<label>_{mean,std,group_std}`, `rollout/normalized/<label>_{mean,std}` | `_compute_advantages` | one set per `_reward_labels()` entry |
 | `rollout/policy_lag` | `_finish_rollouts` | epochs between sampling and training a batch ([rollouts](rollouts.md#n-step-off)) |

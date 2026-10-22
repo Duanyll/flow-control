@@ -256,8 +256,10 @@ class RolloutTrainerBase[ItemT: RolloutIndexedItem](
     # ----------------------------- Training phase ------------------------------- #
 
     def _optimizer_step(self):
-        optimizer_step(
-            self.model, self._optimizer, self._scheduler, self.clip_grad_norm
+        self.log_aggregated_metrics(
+            optimizer_step(
+                self.model, self._optimizer, self._scheduler, self.clip_grad_norm
+            )
         )
 
     def _train_on_rollouts(self, rows: list[Row], advantages: torch.Tensor):

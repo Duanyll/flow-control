@@ -53,7 +53,7 @@ sequenceDiagram
         Note over R0,R1: _loss_batched: Executor rounds, FSDP forward all-gathers
         Note over R0,R1: backward: FSDP all-gathers, gradient reduction only when is_sync_step
         opt is_sync_step
-            Note over R0,R1: clip_grad_norm_ all-reduce, optimizer.step, flush_aggregated_metrics
+            Note over R0,R1: grad-norm all-reduce, optimizer.step, flush_aggregated_metrics
         end
     end
     Note over R0,R1: log_progress_timing, then update_variants(epoch), shard-local
@@ -92,7 +92,7 @@ sequenceDiagram
 | `Executor._round` | `_max_over_ranks` (`all_reduce` MAX) | B |
 | `predict_velocity_batched` | `_sync_max` per call and per chunk, `_share_dummy` broadcast ([microbatching](../adapters/microbatching.md)) | B |
 | Transformer forward / backward | FSDP all-gather; gradient reduce-scatter / all-reduce gated by `set_requires_gradient_sync` | C |
-| `clip_grad_norm_` in `optimizer_step` | DTensor norm reduction | C |
+| gradient norm in `optimizer_step` (every step, clipped or not) | DTensor norm reduction | C |
 | `model_state_dict`, `optimizer_state_dict` and their loaders | DTensor state-dict collectives, inside DCP | C |
 | `flow-control seed` (`save_transformer_to_seed`), serving's DCP loads, `scripts/lora.py`, contrib VAE `export_checkpoint` | `dcp.save` / `dcp.load` with `no_dist=True` | D |
 

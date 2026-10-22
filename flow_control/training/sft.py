@@ -185,16 +185,12 @@ class SftTrainer(
 
     def _after_sync_step(self, total_loss: float):
         """Handle optimizer step, logging, checkpointing after a gradient sync."""
-        optimizer_step(
+        step_metrics = optimizer_step(
             self.model, self._optimizer, self._scheduler, self.clip_grad_norm
         )
         self._current_step += 1
         self.log_metrics(
-            {
-                "train/loss": total_loss,
-                "train/lr": float(self._scheduler.get_last_lr()[0]),
-            },
-            step=self._current_step,
+            {"train/loss": total_loss, **step_metrics}, step=self._current_step
         )
 
         self.save_maybe(

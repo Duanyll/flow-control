@@ -20,6 +20,7 @@ from torch.distributed.checkpoint.state_dict import (
     set_optimizer_state_dict,
 )
 from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import DTensor
 from torch.profiler import ProfilerActivity
 from torch.profiler import profile as torch_profiler
 
@@ -422,14 +423,22 @@ def optimizer_step(
     optimizer: torch.optim.Optimizer,
     scheduler: Any,
     clip_grad_norm: float,
-) -> None:
-    """Clip (optional), step, move the per-step EMAs, advance the schedule, zero grads."""
+) -> dict[str, float]:
+    """Clip (optional), step, move the per-step EMAs, advance the schedule, zero grads.
+    Returns ``train/grad_norm`` (total norm before clipping, the same on every rank)
+    and ``train/lr`` (the rate this step applied)."""
+    lr = float(scheduler.get_last_lr()[0])
+    params = [p for p in model.transformer.parameters() if p.grad is not None]
+    grad_norm = torch.nn.utils.get_total_norm([p.grad for p in params])
+    if isinstance(grad_norm, DTensor):
+        grad_norm = grad_norm.full_tensor()  # FSDP2: reduce the shards' norms
     if clip_grad_norm > 0.0:
-        torch.nn.utils.clip_grad_norm_(model.transformer.parameters(), clip_grad_norm)
+        torch.nn.utils.clip_grads_with_norm_(params, clip_grad_norm, grad_norm)
     optimizer.step()
     model.update_variants("step")
     scheduler.step()
     optimizer.zero_grad()
+    return {"train/grad_norm": grad_norm.item(), "train/lr": lr}
 
 
 # tag -> trainer class, mapping a config's ``launch.type`` to its trainer. Lives
