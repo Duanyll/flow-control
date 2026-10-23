@@ -9,12 +9,14 @@ from pathlib import Path
 
 from rich import print
 
+from flow_control.scripts.seed import seed_is_current
 from flow_control.training.launch_config import LaunchConfig
 from flow_control.utils.config import (
     add_config_patch_arguments,
     format_config_patch_args,
     load_config_file,
 )
+from flow_control.utils.flock import exclusive_lock
 from flow_control.utils.registry import load_plugins
 
 
@@ -54,37 +56,38 @@ def _run_child(launch_config: LaunchConfig, config_data: dict) -> None:
     trainer.run()
 
 
-def is_on_ram_disk(path):
-    path = Path(path).resolve()
+_NETWORK_FILESYSTEMS = (
+    "nfs",
+    "nfs4",
+    "cifs",
+    "smb3",
+    "9p",
+    "lustre",
+    "gpfs",
+    "ceph",
+    "beegfs",
+    "glusterfs",
+)
 
-    for parent in [path] + list(path.parents):
-        if parent.exists():
-            check_path = str(parent)
-            break
-    else:
-        return False
 
+def _filesystem_type(path: str) -> str | None:
+    """The type of the filesystem ``path`` (or its nearest existing parent) is on."""
+    resolved = Path(path).resolve()
+    existing = next(p for p in (resolved, *resolved.parents) if p.exists())
     try:
-        target_dev = os.stat(check_path).st_dev
-
+        device = os.stat(existing).st_dev
         with open("/proc/mounts") as f:
             for line in f:
                 parts = line.split()
-                if len(parts) < 3:
-                    continue
-
-                mount_point = parts[1]
-                fs_type = parts[2]
-
                 if (
-                    os.path.exists(mount_point)
-                    and os.stat(mount_point).st_dev == target_dev
+                    len(parts) >= 3
+                    and os.path.exists(parts[1])
+                    and os.stat(parts[1]).st_dev == device
                 ):
-                    return fs_type.lower() in ("tmpfs", "ramfs")
-    except Exception as e:
-        print(f"Error checking filesystem: {e}")
-
-    return False
+                    return parts[2].lower()
+    except OSError:
+        pass
+    return None
 
 
 def try_preprocess_data(preprocess_config: str | list[str]) -> None:
@@ -125,37 +128,48 @@ def try_generate_dcp_seed(
                 "in the config. Skipping DCP seed generation."
             )
             return None
-        dir: str = config_data["seed_checkpoint_dir"]
-        if not is_on_ram_disk(dir):
+        dir = os.path.normpath(os.path.abspath(config_data["seed_checkpoint_dir"]))
+        fs_type = _filesystem_type(dir)
+        if fs_type in _NETWORK_FILESYSTEMS:
             print(
-                f"[yellow]Warning:[/yellow] 'seed_checkpoint_dir' ({dir}) is not on a RAM disk. DCP seed generation may "
-                "be slow and could wear out your SSD. Consider using a RAM disk for better performance and longevity."
+                f"[yellow]Warning:[/yellow] 'seed_checkpoint_dir' ({dir}) is on a network filesystem "
+                f"({fs_type}); every rank reads the whole seed at start. Put it on node-local storage "
+                "(a local disk or /dev/shm)."
             )
-        if os.path.exists(dir):
-            print(f"[blue]Removing existing seed checkpoint directory:[/blue] {dir}")
-            shutil.rmtree(dir)
-        print(f"[blue]Generating DCP seed checkpoint in:[/blue] {dir}")
-        command = [
-            sys.executable,
-            "-m",
-            "flow_control.scripts.cli",
-            "seed",
-            config_path,
-            *format_config_patch_args(updates, removes),
-        ]
-        print(f"[blue]Executing command:[/blue] {' '.join(command)}")
-        try:
-            subprocess.run(command, check=True)
+        os.makedirs(os.path.dirname(dir), exist_ok=True)
+        # Launches on one node that share the directory build it one at a time.
+        lock = os.path.join(os.path.dirname(dir), f".{os.path.basename(dir)}.lock")
+        with exclusive_lock(lock):
+            if seed_is_current(dir, config_data):
+                print(f"[blue]Reusing the DCP seed checkpoint in:[/blue] {dir}")
+                return dir
+            if os.path.exists(dir):
+                print(
+                    f"[blue]Removing existing seed checkpoint directory:[/blue] {dir}"
+                )
+                shutil.rmtree(dir)
+            print(f"[blue]Generating DCP seed checkpoint in:[/blue] {dir}")
+            command = [
+                sys.executable,
+                "-m",
+                "flow_control.scripts.cli",
+                "seed",
+                config_path,
+                *format_config_patch_args(updates, removes),
+            ]
+            print(f"[blue]Executing command:[/blue] {' '.join(command)}")
+            try:
+                subprocess.run(command, check=True)
+            except subprocess.CalledProcessError as e:
+                code = e.returncode
+                print(
+                    f"[red]Error generating DCP seed checkpoint (exit code {code}) [/red]"
+                )
+                sys.exit(code)
             print(
                 f"[green]DCP seed checkpoint generated successfully in {dir}.[/green]"
             )
             return dir
-        except subprocess.CalledProcessError as e:
-            code = e.returncode
-            print(
-                f"[red]Error generating DCP seed checkpoint (exit code {code}) [/red]"
-            )
-            sys.exit(code)
     return None
 
 
@@ -230,6 +244,9 @@ def run(
     """Launch training as the parent process (sets up env, execs torchrun)."""
     launch_config, config = _load_launch_config(config_path, updates, removes)
 
+    for k, v in launch_config.env.items():  # before the seed and preprocess steps too
+        print(f"[blue]Setting environment variable:[/blue] {k}={v}")
+        os.environ[k] = v
     try_generate_dcp_seed(config_path, launch_config, config, updates, removes)
     if launch_config.preprocess_config:
         try_preprocess_data(launch_config.preprocess_config)
@@ -248,17 +265,17 @@ def run(
         launch_config.type,
     ]
 
-    envs = dict(launch_config.env)
-    if launch_config.trackio_dir is not None and "TRACKIO_DIR" not in envs:
+    envs: dict[str, str] = {}
+    if launch_config.trackio_dir is not None and "TRACKIO_DIR" not in launch_config.env:
         envs["TRACKIO_DIR"] = launch_config.trackio_dir
     if isinstance(launch_config.devices, list):
         envs["CUDA_VISIBLE_DEVICES"] = ",".join(str(d) for d in launch_config.devices)
-    if "OMP_NUM_THREADS" not in envs:
+    if "OMP_NUM_THREADS" not in launch_config.env:
         # omp_threads = max(1, (os.cpu_count() or 0) // num_processes)
         # Call `nproc` to get the number of CPUs available to this process
         omp_threads = max(1, _detect_nproc() // num_processes)
         envs["OMP_NUM_THREADS"] = str(omp_threads)
-    if "LOG_DIR" not in envs and not os.getenv("LOG_DIR"):
+    if not os.getenv("LOG_DIR"):
         envs["LOG_DIR"] = _default_log_dir()
     for k, v in envs.items():
         print(f"[blue]Setting environment variable:[/blue] {k}={v}")

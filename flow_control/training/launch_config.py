@@ -19,6 +19,9 @@ class LaunchConfig(BaseModel):
     type: str
     devices: int | list[int] | Literal["all"] = "all"
     generate_dcp_seed: bool = False
+    """Before torchrun, make ``seed_checkpoint_dir`` hold this config's seed: kept when
+    its stamp matches ``launch.type`` and the trainer's ``seed_config_keys``, else
+    rebuilt by ``flow-control seed``."""
     preprocess_config: str | list[str] | None = None
     trackio_dir: str | None = "./runs/.trackio"
     """Local Trackio storage directory exported as ``TRACKIO_DIR`` by launcher."""

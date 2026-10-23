@@ -38,6 +38,12 @@
 }
 ```
 
+### Load weights from a node-local copy
+
+```jsonc
+"launch": {"env": {"FLOW_CONTROL_WEIGHT_CACHE": "/local/disk/flow-control/weights"}} // or export it in the job script
+```
+
 ### A weight-only fp8 checkpoint
 
 ```jsonc
@@ -61,6 +67,14 @@ flowchart TB
 ```
 
 When `load_model` reuses a cached transformer (same `hf_model.config_key`), the adapter only calls `_attach`. The shared model cache is described in [../scripts/serving.md](../scripts/serving.md).
+
+`from_pretrained` memory-maps safetensors files and pages them in on demand; on network storage that is a stream of small reads, which a busy disk array serves far below its sequential bandwidth. With the environment variable `FLOW_CONTROL_WEIGHT_CACHE` naming a directory on a local disk, every `HfModelLoader` of a module (`_weights_location`: the transformer, full variants, text encoders, VAEs, scorer models) first copies the model directory there in large concurrent sequential reads, and loads the copy (`utils/weight_cache.py`). Tokenizers and processors read their small files in place; the meta path reads only `config.json`.
+
+- One copy per machine: the ranks take a per-entry `flock`, and a file appears only complete (temporary name, then rename). A copy is valid while its size and mtime equal the source's; the directory may be deleted at any time, and nothing evicts entries. Hits bump atime, which an atime-based disk reaper sorts by.
+- Of the weights in a directory only the safetensors named the diffusers / transformers way are copied when there are any, not the open_clip, PyTorch or Flax copies some repos carry.
+- Hub repos are copied only with `HF_HUB_OFFLINE=1`, where the local hub cache is what `from_pretrained` reads anyway; local directories always. No copy is made, and the weights load in place, when the variable is unset, the repo is not in the local hub cache, the source is on the cache's own filesystem, or the disk lacks room.
+- A tmpfs (`/tmp`, `/dev/shm`) is a poor cache: copies count against the job's memory, and the free-space check sees the tmpfs size, not the memory limit.
+- Code that calls `from_pretrained` itself loads `pretrained_dir(name_or_path, subfolder, revision) or name_or_path` (the CLIP scorers).
 
 ## Python spec
 

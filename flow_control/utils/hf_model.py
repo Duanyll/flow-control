@@ -16,6 +16,7 @@ from safetensors import safe_open
 from . import device as devutil
 from .logging import get_logger
 from .types import TorchDType
+from .weight_cache import pretrained_dir
 
 logger = get_logger(__name__)
 
@@ -193,26 +194,38 @@ class HfModelLoader[T](BaseModel):
         self._model = model
         return model
 
-    def _load_with_from_pretrained(self, model_cls, device: torch.device) -> T:
-        if self.dequantize and (files := self._fp8_files()):
-            return self._load_dequantized(model_cls, device, files)
-        kwargs = {
-            **self.extra_from_pretrained_kwargs,
-        }
-        kwargs.setdefault("local_files_only", _hf_local_files_only())
+    def _weights_location(self, model_cls) -> tuple[str, dict[str, Any]]:
+        """What ``from_pretrained`` loads from: for a module, a node-local copy of its
+        directory when ``FLOW_CONTROL_WEIGHT_CACHE`` is set (``utils/weight_cache``);
+        else the configured repo or path, with the ``revision`` / ``subfolder``
+        kwargs that locate it. Tokenizers and processors read small files in place."""
+        if issubclass(model_cls, torch.nn.Module) and (
+            local := pretrained_dir(
+                self.pretrained_model_id, self.subfolder, self.revision
+            )
+        ):
+            return local, {}
+        location: dict[str, Any] = {}
         if self.revision != "main":
-            kwargs["revision"] = self.revision
+            location["revision"] = self.revision
         if self.subfolder is not None:
-            kwargs["subfolder"] = self.subfolder
+            location["subfolder"] = self.subfolder
+        return self.pretrained_model_id, location
+
+    def _load_with_from_pretrained(self, model_cls, device: torch.device) -> T:
+        path, location = self._weights_location(model_cls)
+        if self.dequantize and (
+            files := self._fp8_files(path, location.get("subfolder"))
+        ):
+            return self._load_dequantized(model_cls, device, files)
+        kwargs = {**self.extra_from_pretrained_kwargs, **location}
+        kwargs.setdefault("local_files_only", _hf_local_files_only())
 
         if self.library == "diffusers":
             kwargs["torch_dtype"] = self.dtype
         else:  # transformers and custom (transformers-style) classes
             kwargs["dtype"] = self.dtype
-        model = model_cls.from_pretrained(
-            self.pretrained_model_id,
-            **kwargs,
-        )
+        model = model_cls.from_pretrained(path, **kwargs)
         logger.info(
             f"Loaded model {self.class_name} from {self.pretrained_model_id}/{self.subfolder or ''} "
             f"with dtype {self.dtype}"
@@ -225,16 +238,16 @@ class HfModelLoader[T](BaseModel):
 
     # ------------------------- weight-only fp8 checkpoints ---------------------- #
 
-    def _fp8_files(self) -> list[str]:
+    def _fp8_files(self, path: str, subfolder: str | None) -> list[str]:
         """The checkpoint's safetensors files when they hold ``weight_scale`` tensors."""
-        pattern = os.path.join(self.subfolder or "", "*.safetensors")
-        root = self.pretrained_model_id
+        pattern = os.path.join(subfolder or "", "*.safetensors")
+        root = path
         if not os.path.isdir(root):
             root = snapshot_download(
                 root,
                 revision=self.revision,
                 allow_patterns=[pattern],
-                ignore_patterns=None if self.subfolder else ["*/*"],
+                ignore_patterns=None if subfolder else ["*/*"],
                 local_files_only=_hf_local_files_only(),
             )
         files = sorted(glob.glob(os.path.join(root, pattern)))
@@ -325,9 +338,9 @@ class HfModelLoader[T](BaseModel):
         logger.debug(f"Inferred device map for {self.class_name}: {device_map}")
 
         # Call from_pretrained again with the inferred device map
+        path, location = self._weights_location(model_cls)
         kwargs = {
-            "revision": self.revision,
-            "subfolder": self.subfolder,
+            **location,
             "device_map": device_map,
             **self.extra_from_pretrained_kwargs,
         }
@@ -336,10 +349,7 @@ class HfModelLoader[T](BaseModel):
             kwargs["torch_dtype"] = self.dtype
         else:  # transformers and custom (transformers-style) classes
             kwargs["dtype"] = self.dtype
-        model = model_cls.from_pretrained(
-            self.pretrained_model_id,
-            **kwargs,
-        )
+        model = model_cls.from_pretrained(path, **kwargs)
         logger.info(
             f"Loaded model {self.class_name} from {self.pretrained_model_id}/{self.subfolder or ''} "
             f"with dtype {self.dtype} and device map {device_str}"

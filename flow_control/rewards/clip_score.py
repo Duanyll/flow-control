@@ -6,6 +6,7 @@ from pydantic import ConfigDict, Field, PrivateAttr
 from torch import Tensor
 
 from flow_control.samplers.node import Row
+from flow_control.utils.weight_cache import pretrained_dir
 
 from .base import BaseScorer, LocalReward, scorer_registry
 from .normalize import AffineNormalize, Normalize
@@ -36,12 +37,13 @@ class ClipScoreScorer(BaseScorer, LocalReward[Row, Tensor]):
         from transformers import CLIPModel, CLIPProcessor
 
         self._device = device
-        model = CLIPModel.from_pretrained(self.model_name)
+        source = pretrained_dir(self.model_name) or self.model_name
+        model = CLIPModel.from_pretrained(source)
         model.eval()
         # transformers wraps `to()` in functools.wraps, so both checkers read the
         # decorated signature as unbound and take `device` for `self`.
         self._model = model.to(device)  # ty: ignore[invalid-argument-type]
-        self._processor = CLIPProcessor.from_pretrained(self.model_name)
+        self._processor = CLIPProcessor.from_pretrained(source)
 
         # Build image transform from processor config
         img_proc = self._processor.image_processor

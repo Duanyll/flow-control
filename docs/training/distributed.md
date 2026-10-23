@@ -8,7 +8,7 @@ Every rank runs the same `run()`. A collective blocks until every rank issues it
 
 ```jsonc
 {
-  "launch": {"type": "nft", "devices": 8, "env": {"NCCL_P2P_LEVEL": "SYS"}}, // env: exported before torchrun; the library reads none of it
+  "launch": {"type": "nft", "devices": 8, "env": {"NCCL_P2P_LEVEL": "SYS"}}, // env: exported before the seed step and torchrun
   // "hsdp_shard_dim": 1 // mesh (8, 1): full weights on every rank, gradients all-reduced (DDP-like)
 }
 ```

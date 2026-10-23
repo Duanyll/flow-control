@@ -25,12 +25,12 @@
   "launch": {
     "type": "sft",                 // a trainer_registry tag; a plugin trainer's module goes in "imports"
     "devices": [4, 5, 6, 7],       // "all" (default), a count (the first N GPUs), or ids exported as CUDA_VISIBLE_DEVICES
-    "generate_dcp_seed": true,     // rebuild seed_checkpoint_dir before every launch
+    "generate_dcp_seed": true,     // keep seed_checkpoint_dir when its stamp matches this config, else rebuild it
     "preprocess_config": ["examples/sft/flux_t2i/preprocess.jsonc"], // each runs as `flow-control preprocess <file>` before training
     // "trackio_dir": "./runs/.trackio",
-    "env": {"NCCL_P2P_LEVEL": "SYS"}  // exported to torchrun and the ranks only: the seed and preprocess steps run before it
+    "env": {"NCCL_P2P_LEVEL": "SYS"}  // exported first: the seed and preprocess steps see it too
   },
-  "seed_checkpoint_dir": "/dev/shm/flow-control/seed" // top level; launch warns when it is not on tmpfs / ramfs
+  "seed_checkpoint_dir": "/dev/shm/flow-control/seed" // top level; node-local (tmpfs or a local disk): launch warns on a network filesystem
 }
 ```
 
@@ -43,8 +43,10 @@ flow-control launch train.jsonc --update '$.train_steps=100'  # the patches reac
 ```mermaid
 flowchart TB
   cli["flow-control launch cfg --update/--remove<br/>launch.run: _load_launch_config<br/>(torch-free, no plugins)"]
-  cli --> seed{"launch.generate_dcp_seed"}
-  seed -->|true| s["subprocess: flow-control seed cfg + patches<br/>after rmtree(seed_checkpoint_dir)"]
+  cli --> envs["export launch.env"] --> seed{"launch.generate_dcp_seed"}
+  seed -->|true| lock["flock beside seed_checkpoint_dir<br/>seed_is_current"]
+  lock -->|yes| pre
+  lock -->|no| s["subprocess: flow-control seed cfg + patches<br/>after rmtree(seed_checkpoint_dir)"]
   seed -->|false| pre{"launch.preprocess_config"}
   s --> pre
   pre -->|set| p["subprocess per file: flow-control preprocess file"]
@@ -56,7 +58,7 @@ flowchart TB
 
 | Variable | Value |
 |---|---|
-| everything in `launch.env` | As given |
+| everything in `launch.env` | As given, before the seed step |
 | `TRACKIO_DIR` | `launch.trackio_dir`, unless `launch.env` sets it |
 | `CUDA_VISIBLE_DEVICES` | `launch.devices` when it is a list |
 | `OMP_NUM_THREADS` | `nproc // N`, unless `launch.env` sets it |
@@ -79,13 +81,19 @@ trainer = trainer_registry.get(config["launch"]["type"])(**config)
 trainer.set_seed()         # rank 0 outside torchrun: the LoRA initial values are a function of `seed`
 trainer.seed_checkpoint()  # BaseTrainer: model.load_transformer(cpu), then save_transformer_to_seed:
                            #   dcp.save(get_state_dict(transformer, [])[0], checkpoint_id=seed_checkpoint_dir, no_dist=True)
+# then .seed-stamp.json: {"keys": seed_config_keys, "config": sha256 of launch.type and those keys'
+#   values in the loaded config dict, "files": {name: size} of the seed}
 ```
 
-Trainers build the transformer on the meta device, shard it, and DCP-load the seed (`BaseTrainer.load_transformer_from_seed`). Each rank reads only its own shards. Every rank also starts from the same values: `fully_shard` broadcasts nothing, so values drawn at load time (LoRA `A`) must be drawn once, here. What the seed contains and what `dcp.load` cannot restore is in [adapter](../adapters/adapter.md#meta-init-and-the-seed-checkpoint); the PyTorch side is in the [FSDP2 / DCP guide](../guides/fsdp2-dcp.md).
+With `generate_dcp_seed`, launch keeps an existing seed when `seed_is_current`: same stamped values (`BaseTrainer.seed_config_keys` is `("model", "seed")`) and every file present at its size. Other keys (data, optimizer, the judge URL) do not invalidate it, so resubmissions and requeues on one node skip the rebuild. A seed on node-local disk outlives the job and serves the next launch on that node; a seed of another config in the same directory is replaced. Launches that share a `seed_checkpoint_dir` on one node build it one at a time under a `flock`, but a replacement can delete a seed another job's ranks are still reading: give configs that run concurrently on one node their own directories.
+
+Trainers build the transformer on the meta device, shard it, and DCP-load the seed (`BaseTrainer.load_transformer_from_seed`). Each rank keeps only its own shards but reads every tensor whole (the seed stores one chunk per tensor), so the seed belongs on node-local storage. Every rank also starts from the same values: `fully_shard` broadcasts nothing, so values drawn at load time (LoRA `A`) must be drawn once, here. What the seed contains and what `dcp.load` cannot restore is in [adapter](../adapters/adapter.md#meta-init-and-the-seed-checkpoint); the PyTorch side is in the [FSDP2 / DCP guide](../guides/fsdp2-dcp.md).
 
 - The seed process holds the whole transformer, full variant copies included, in CPU memory.
 - `generate_dcp_seed: true` without a `seed_checkpoint_dir` only warns and skips.
-- A trainer of something other than the transformer overrides `seed_checkpoint` (contrib `rgba_vae_training`).
+- The stamp covers the config, not the weights it names or the code: after replacing a checkpoint in place, downloading a newer revision of a hub repo the config loads at `main`, or changing how a model loads or initializes, delete the seed directory.
+- A trainer of something other than the transformer overrides `seed_checkpoint` and `seed_config_keys` (contrib `rgba_vae_training`). An override of `seed_checkpoint` below the class that declares `seed_config_keys`, or `()`, writes no stamp, so every launch rebuilds the seed (`_stamp_keys`).
+- The seed process reads the pretrained transformer once; set `FLOW_CONTROL_WEIGHT_CACHE` when it lives on network storage ([adapter](../adapters/adapter.md#loading)).
 
 ## Preprocess Pipeline
 
@@ -126,4 +134,4 @@ Commands have no registry; a new command is a change to `scripts/cli.py`. What a
 
 - `LaunchConfig` and `scripts/launch.py` stay torch-free and plugin-free.
 - `--update` / `--remove` reach every process that reads the same file; a command that spawns another on the same file forwards them (`format_config_patch_args`).
-- A trainer serves `launch` through `run`, `seed` through `seed_checkpoint` and `export` through `export_checkpoint` (`BaseTrainer` lifecycle hooks); nothing outside the trainer special-cases a trainer type.
+- A trainer serves `launch` through `run`, `seed` through `seed_checkpoint` and `export` through `export_checkpoint` (`BaseTrainer` lifecycle hooks); nothing outside the trainer special-cases a trainer type. `seed_config_keys` must name every top-level config key its `seed_checkpoint` reads, or launch reuses a stale seed.

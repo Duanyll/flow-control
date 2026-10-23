@@ -197,7 +197,7 @@ class SftTrainer(TrainingPredictionMixin, ValidationMixin, MicrobatchTrainMixin,
     def load_state_dict(self, state_dict: dict[str, Any]) -> None: ...
 ```
 
-`seed_checkpoint` (`flow-control seed`) and `export_checkpoint` (`flow-control export`) have defaults on `BaseTrainer`; a trainer of something other than the transformer overrides them (contrib `VaeTrainer`).
+`seed_checkpoint` (`flow-control seed`) and `export_checkpoint` (`flow-control export`) have defaults on `BaseTrainer`; a trainer of something other than the transformer overrides them (contrib `VaeTrainer`), and with `seed_checkpoint` also `seed_config_keys`, the config keys launch compares before reusing a seed ([cli](../scripts/cli.md#seed-checkpoint)).
 
 ### Training Arithmetic
 

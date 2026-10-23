@@ -13,7 +13,7 @@ Related chapters:
 ```jsonc
 {
   "launch": {"type": "sft", "generate_dcp_seed": true}, // flow-control seed before torchrun (cli.md)
-  "seed_checkpoint_dir": "/dev/shm/flow-control/seed",  // DCP, written once by a single process
+  "seed_checkpoint_dir": "/dev/shm/flow-control/seed",  // DCP, written once by a single process; node-local, every rank reads it whole
   "hsdp_shard_dim": 4,         // mesh (W / 4, 4) named ("replicate", "shard"); 1: replicate only
   // "gradient_checkpointing": true,
   "checkpoint_root": "$auto",  // training checkpoints: DCP directories step_* and rolling_step_*

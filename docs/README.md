@@ -11,7 +11,7 @@
 | [config-plugins](overview/config-plugins.md) | Config loading, `imports`, `Registry` / `RegistryUnion`, every registry |
 | [row](overview/row.md) | The row dict every stage shares: rules, reserved and runtime keys, shapes, precision |
 | **Adapters** | |
-| [adapter](adapters/adapter.md) | `_predict_velocity`, framework conventions, load order, meta init from the seed checkpoint |
+| [adapter](adapters/adapter.md) | `_predict_velocity`, framework conventions, load order, node-local weight copies, meta init from the seed checkpoint |
 | [precision](adapters/precision.md) | Storage / compute / trainable dtypes, layerwise upcasting, fp32 EMA |
 | [microbatching](adapters/microbatching.md) | Logical samples outside the adapter, physical batches inside; the collective contract |
 | [variants](adapters/variants.md) | LoRA / EMA / full / alias weight sets, O(1) selection, offline LoRA conversion |
@@ -35,7 +35,7 @@
 | [sampling](math/sampling.md) | Shifts, grids, transitions, multistep solvers, guidance: each node's formula |
 | [objectives](math/objectives.md) | SFT, advantages, GRPO, NFT / AWM / RAM, EMA warmups, gradient accumulation |
 | **Scripts** | |
-| [cli](scripts/cli.md) | Every command; launch; seed checkpoint; preprocess pipeline |
+| [cli](scripts/cli.md) | Every command; launch; seed checkpoint and its reuse; preprocess pipeline |
 | [serving](scripts/serving.md) | Outdated, needs an interface refactor: stateless engine, shared model cache, task templates |
 | **Guides** | |
 | [fsdp2-dcp](guides/fsdp2-dcp.md) | FSDP2 and DCP as this repo uses them ([runnable example](guides/fsdp/dcp.py)) |

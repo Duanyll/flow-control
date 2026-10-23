@@ -4,7 +4,7 @@ import random
 from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import wraps
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import numpy as np
 import torch
@@ -107,6 +107,12 @@ class BaseTrainer(BaseModel):
     def run(self) -> None:
         """Run the trainer's main loop. Subclasses implement this."""
         raise NotImplementedError(f"{type(self).__name__} does not implement run().")
+
+    seed_config_keys: ClassVar[tuple[str, ...]] = ("model", "seed")
+    """Top-level config keys :meth:`seed_checkpoint` depends on, besides
+    ``launch.type``. ``launch.generate_dcp_seed`` reuses a seed stamped with the same
+    values (``scripts/seed.py``). An override of :meth:`seed_checkpoint` declares its
+    own; ``()`` writes no stamp, so every launch rebuilds the seed."""
 
     def seed_checkpoint(self) -> None:
         """Generate a DCP seed checkpoint (``flow-control seed``).

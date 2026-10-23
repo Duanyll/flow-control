@@ -7,7 +7,7 @@ training, gradient accumulation, and optional PatchGAN discriminator.
 import os
 from contextlib import nullcontext
 from functools import partial
-from typing import Any, TypedDict, cast
+from typing import Any, ClassVar, TypedDict, cast
 
 import torch
 import torch.distributed.checkpoint as dcp
@@ -209,6 +209,8 @@ class VaeTrainer(LoggingMixin, EpochLoopMixin, BaseTrainer, CheckpointingMixin):
                 fully_shard(submodule, mesh=self.mesh)
         fully_shard(model, mesh=self.mesh)
         logger.info("Applied FSDP2 sharding to VAE.")
+
+    seed_config_keys: ClassVar[tuple[str, ...]] = ("vae", "do_convert_to_rgba", "seed")
 
     def seed_checkpoint(self) -> None:
         """Seed the (optionally RGBA-converted) VAE.
