@@ -278,7 +278,7 @@ The server hosts the scorers of a model too large to load on every training rank
 
 ```python
 class LLMClient(BaseModel):
-    base_url: str = "https://api.openai.com/v1"
+    base_url: str | list[str] = "https://api.openai.com/v1"  # a list: replicas of one model, taken in turn
     api_key: str = ""
     model: str = "auto"  # auto: the first id of GET /models
     max_concurrency: int = 0  # requests in flight; 0: unlimited

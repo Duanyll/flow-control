@@ -6,7 +6,7 @@ from typing import Any, Literal, TypedDict
 
 import json5
 import torch
-from pydantic import BaseModel, ConfigDict, PrivateAttr
+from pydantic import BaseModel, ConfigDict, PrivateAttr, field_validator
 
 from flow_control.utils.aiohttp_session import AiohttpSession
 from flow_control.utils.logging import get_logger
@@ -45,7 +45,9 @@ class Message(TypedDict):
 class LLMClient(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    base_url: str = "https://api.openai.com/v1"
+    base_url: str | list[str] = "https://api.openai.com/v1"
+    """One endpoint, or several serving the same model (judge replicas on
+    different nodes); requests take the listed endpoints in turn."""
     api_key: str = ""
     timeout: int = 120
     retries: int = 2  # connection errors and ordinary retryable HTTP responses
@@ -64,6 +66,22 @@ class LLMClient(BaseModel):
     # One aiohttp session per event loop (a client outlives the loops it is used
     # on), the max_concurrency slots and the retries; built at first use.
     _http: AiohttpSession | None = PrivateAttr(default=None)
+    _next_endpoint: int = PrivateAttr(default=0)
+
+    @field_validator("base_url")
+    @classmethod
+    def _at_least_one_endpoint(cls, value: str | list[str]) -> str | list[str]:
+        if not value:
+            raise ValueError("base_url needs at least one endpoint.")
+        return value
+
+    def _endpoint(self) -> str:
+        """The next endpoint, round-robin over `base_url` when it is a list."""
+        if isinstance(self.base_url, str):
+            return self.base_url
+        url = self.base_url[self._next_endpoint % len(self.base_url)]
+        self._next_endpoint += 1
+        return url
 
     def _http_session(self) -> AiohttpSession:
         if self._http is None:
@@ -91,7 +109,7 @@ class LLMClient(BaseModel):
             if self.model != "auto":
                 return self.model
 
-            async with http.session().get(f"{self.base_url}/models") as resp:
+            async with http.session().get(f"{self._endpoint()}/models") as resp:
                 resp.raise_for_status()
                 data = await resp.json()
                 models = data.get("data", [])
@@ -180,7 +198,7 @@ class LLMClient(BaseModel):
 
         async with http.slot():
             model_name = await self.get_model_name()
-            url = f"{self.base_url}/chat/completions"
+            url = f"{self._endpoint()}/chat/completions"
 
             messages: list[Message] = []
             if context:
