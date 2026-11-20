@@ -18,10 +18,10 @@ import torch.distributed as dist
 from pydantic import BaseModel
 
 from flow_control.adapters import ModelAdapter
-from flow_control.data import KEY, OnlineStore, PromptSampling, RowCursor
+from flow_control.data import KEY, LOSS_WEIGHT, OnlineStore, PromptSampling, RowCursor
 from flow_control.rewards import RewardProfile, reduce_reward_profiles
 from flow_control.samplers import Observer, Row
-from flow_control.training.rollouts import Pending, Rollout
+from flow_control.training.rollouts import Pending, Rollout, as_advantages
 from flow_control.utils.logging import get_logger
 from flow_control.utils.tensor import deep_cast_float_dtype
 
@@ -325,9 +325,10 @@ class RolloutMixin(RunnerMixin, LoggingMixin, BaseTrainer, BaseModel):
             device=gathered_rewards.device,
             dtype=gathered_rewards.dtype,
         )
-        advantages = self.rollout.advantages(
-            gathered_rewards, prompt_ids, weights, fields
+        result = as_advantages(
+            self.rollout.advantages(gathered_rewards, prompt_ids, weights, fields)
         )
+        advantages, loss_weights = result.values, result.loss_weights
 
         # Log aggregate reward plus per-component raw/normalized stats. The
         # ``group_std`` entries are the mean over prompts of the within-group
@@ -345,6 +346,11 @@ class RolloutMixin(RunnerMixin, LoggingMixin, BaseTrainer, BaseModel):
             "rollout/reward_std": combined.std(correction=0).item(),
             "rollout/reward_group_std": group_std(combined),
             "rollout/adv_abs_mean": advantages.abs().mean().item(),
+            "rollout/trained_fraction": (
+                (loss_weights > 0).float().mean().item()
+                if loss_weights is not None
+                else 1.0
+            ),
         }
         for i, label in enumerate(labels):
             metrics[f"rollout/raw/{label}_mean"] = (
@@ -377,10 +383,16 @@ class RolloutMixin(RunnerMixin, LoggingMixin, BaseTrainer, BaseModel):
                         "weights": weights.tolist(),
                         "combined": combined[i].item(),
                         "advantage": advantages[i].item(),
+                        "loss_weight": (
+                            loss_weights[i].item() if loss_weights is not None else 1.0
+                        ),
                     }
                     f.write(json.dumps(record) + "\n")
 
         local_b = local_rewards.shape[0]
         start = rank * local_b
         end = start + local_b
+        if loss_weights is not None:
+            for row, weight in zip(rows, loss_weights[start:end].tolist(), strict=True):
+                row[LOSS_WEIGHT] = float(weight)
         return advantages[start:end].cpu()

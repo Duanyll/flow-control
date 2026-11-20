@@ -19,6 +19,10 @@ IMAGE_SIZE = "image_size"
 """``(h, w)`` written by the processor."""
 PADDING = "padding"
 """``True`` on plan-time padding rows: forwarded as usual, loss / outputs dropped."""
+LOSS_WEIGHT = "loss_weight"
+"""Per-row loss multiplier the RL trainer writes from the rollout program's
+``Advantages.loss_weights``; absent means 1. ``0`` keeps the row in the training
+plan (every rank forwards equal counts) but trains nothing on it."""
 
 KEY_PATTERN = re.compile(r"[A-Za-z0-9._-]+")
 

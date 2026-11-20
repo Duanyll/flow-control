@@ -12,7 +12,7 @@ from flow_control.samplers import BaseGrid, GridFrame, Observer, Row
 from flow_control.utils.registry import Registry, RegistryUnion
 from flow_control.utils.tensor import deep_move_to_device
 
-from .rollout_trainer import RolloutTrainerBase
+from .rollout_trainer import RolloutTrainerBase, loss_weight
 from .train_timesteps import TrainTimesteps
 
 
@@ -121,14 +121,16 @@ class EndpointTrainer(RolloutTrainerBase[EndpointTrainItem]):
             with torch.no_grad(), self.model.use_variant(name):
                 aux[name] = self.predict_training(points)
         losses: list[torch.Tensor] = []
-        for index, (point, current) in enumerate(
-            zip(points, self.predict_training(points), strict=True)
+        for index, (item, point, current) in enumerate(
+            zip(items, points, self.predict_training(points), strict=True)
         ):
             out = self.objective.compute(
                 point, current, {name: values[index] for name, values in aux.items()}
             )
-            self.log_aggregated_metrics(
-                {f"train/{key}": value for key, value in out.metrics.items()}
-            )
-            losses.append(out.loss)
+            weight = loss_weight(rows[item.rollout_idx])
+            if weight > 0:  # an excluded row's metrics describe nothing trained on
+                self.log_aggregated_metrics(
+                    {f"train/{key}": value for key, value in out.metrics.items()}
+                )
+            losses.append(out.loss * weight)
         return torch.stack(losses).mean()

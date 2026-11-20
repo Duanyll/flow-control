@@ -26,7 +26,7 @@ from flow_control.utils.logging import get_logger
 from flow_control.utils.tensor import deep_move_to_device
 
 from .mixins import trainer_registry
-from .rollout_trainer import RolloutTrainerBase
+from .rollout_trainer import RolloutTrainerBase, loss_weight
 
 logger = get_logger(__name__)
 
@@ -189,6 +189,7 @@ class GrpoTrainer(RolloutTrainerBase[GrpoTrainItem]):
                 std_dev=output.std_dev,
                 ref_mean=ref_mean,
             )
+            * loss_weight(rows[item.rollout_idx])
             for item, point, output, ref_mean in zip(
                 items, points, outputs, ref_means, strict=True
             )

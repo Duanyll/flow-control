@@ -5,12 +5,21 @@
 ``rollout_registry`` from a config's ``imports``.
 """
 
-from .base import BaseRollout, PointwiseRollout, Rollout, rollout_registry, write
+from .base import (
+    Advantages,
+    BaseRollout,
+    PointwiseRollout,
+    Rollout,
+    as_advantages,
+    rollout_registry,
+    write,
+)
 from .pairwise import preferences, schedule, win_rates
 from .round_robin import RoundRobinRollout
 from .runner import Pending, RewardContext, Runner, SampleContext
 
 __all__ = [
+    "Advantages",
     "BaseRollout",
     "Pending",
     "PointwiseRollout",
@@ -19,6 +28,7 @@ __all__ = [
     "RoundRobinRollout",
     "Runner",
     "SampleContext",
+    "as_advantages",
     "preferences",
     "rollout_registry",
     "schedule",

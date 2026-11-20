@@ -22,6 +22,7 @@ from rich.progress import Progress
 from torch.profiler import record_function
 
 from flow_control.adapters import ModelAdapter
+from flow_control.data import LOSS_WEIGHT
 from flow_control.rewards.base import load_rewards
 from flow_control.samplers import Row
 from flow_control.training.rollouts import Rollout
@@ -52,6 +53,12 @@ from .mixins.base import (
 from .mixins.microbatch import RolloutIndexedItem
 
 logger = get_logger(__name__)
+
+
+def loss_weight(row: Row) -> float:
+    """The row's :data:`~flow_control.data.LOSS_WEIGHT`: 1 unless the rollout
+    program excluded it (:class:`~flow_control.training.rollouts.Advantages`)."""
+    return float(row.get(LOSS_WEIGHT, 1.0))
 
 
 class RolloutTrainerBase[ItemT: RolloutIndexedItem](
@@ -154,7 +161,8 @@ class RolloutTrainerBase[ItemT: RolloutIndexedItem](
     def _loss_batched(
         self, items: list[ItemT], rows: list[Row], advantages: torch.Tensor
     ) -> torch.Tensor:
-        """Mean loss of one microbatch, attached to the graph."""
+        """Mean loss of one microbatch, attached to the graph; every item's loss
+        is scaled by its row's :func:`loss_weight`."""
         ...
 
     def _check_rollouts(self, rows: list[Row]) -> None:

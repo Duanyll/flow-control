@@ -254,7 +254,7 @@ def _run_epoch(self) -> None:  # RolloutTrainerBase
 | Hook | Default | Overridden by |
 |---|---|---|
 | `_build_train_plan(rows) -> list[list[ItemT]]` | abstract | GRPO: recorded steps, rollouts shuffled, steps contiguous; endpoint: `train_timesteps.draw` per rollout |
-| `_loss_batched(items, rows, advantages) -> Tensor` | abstract | GRPO: clipped ratio + `kl_beta` × KL to `ref`; endpoint: `objective.compute` per point, mean |
+| `_loss_batched(items, rows, advantages) -> Tensor` | abstract | GRPO: clipped ratio + `kl_beta` × KL to `ref`; endpoint: `objective.compute` per point, mean; each item's loss times its row's `loss_weight` (1 unless the program excluded the row) |
 | `_check_rollouts(rows)` | no-op | GRPO: every row recorded a stochastic step |
 | `_rollout_observers() -> list[(type, Observer)]` | `[]` | GRPO: `(BaseTransition, record)`; endpoint: `(BaseGrid, keep_sigmas)` |
 | `_rollout_variant() -> str` | `"default"` | endpoint: `objective.rollout_variant()` |
@@ -310,7 +310,7 @@ class AnchoredFmObjective(BaseObjective):
 
 ### Advantages, Train Timesteps, Weightings
 
-Advantages belong to the rollout program ([rollouts](rollouts.md#rollout-programs)): `_compute_advantages` gathers the batch and calls `rollout.advantages(rewards, prompt_ids, weights, fields)`; `pointwise` / `round_robin` pick `per_prompt`, `global` or `gdpo` with `rollout.advantage` ([objectives](../math/objectives.md#advantage-estimators)).
+Advantages belong to the rollout program ([rollouts](rollouts.md#rollout-programs)): `_compute_advantages` gathers the batch and calls `rollout.advantages(rewards, prompt_ids, weights, fields)`, which may return `Advantages(values, loss_weights)`: the trainer writes each row's weight to `row[LOSS_WEIGHT]` (logged as `rollout/trained_fraction`) and `_loss_batched` scales the row's loss by it, so a program can exclude a row (weight 0) instead of giving it advantage 0; `pointwise` / `round_robin` pick `per_prompt`, `global` or `gdpo` with `rollout.advantage` ([objectives](../math/objectives.md#advantage-estimators)).
 
 ```python
 class BaseTrainTimesteps(BaseModel, ABC):  # train_timesteps_registry: grid, continuous

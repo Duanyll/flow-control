@@ -21,7 +21,16 @@ from .grouping import (
 from .index import Index, IndexEntry
 from .pack import PackConfig, pack
 from .reports import ReportConfig, ReportWriter
-from .rows import COST, IMAGE_SIZE, KEY, PADDING, Row, is_padding, shape_signature
+from .rows import (
+    COST,
+    IMAGE_SIZE,
+    KEY,
+    LOSS_WEIGHT,
+    PADDING,
+    Row,
+    is_padding,
+    shape_signature,
+)
 from .sources import RawSource, open_source, source_registry
 from .store import (
     DirectoryStore,
@@ -107,6 +116,7 @@ __all__ = [
     "COST",
     "IMAGE_SIZE",
     "KEY",
+    "LOSS_WEIGHT",
     "PADDING",
     "CacheOutputConfig",
     "DatasetConfig",

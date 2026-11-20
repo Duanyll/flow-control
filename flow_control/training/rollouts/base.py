@@ -8,6 +8,7 @@ and returns the rows the trainer trains on, their ``reward_raw`` / ``reward``
 :meth:`BaseRollout.advantages` turns the batch's gathered rewards into advantages.
 """
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self
 
 import torch
@@ -64,8 +65,10 @@ class BaseRollout[G](BaseModel):
         prompt_ids: Tensor,
         weights: Tensor,
         fields: dict[str, list[Any]],
-    ) -> Tensor:
-        """``[B]`` advantages of the batch, all ranks' rollouts in rank order.
+    ) -> "Tensor | Advantages":
+        """``[B]`` advantages of the batch, all ranks' rollouts in rank order,
+        as a tensor or as :class:`Advantages` when some rows are not to be
+        trained on.
 
         *rewards* ``[B, C]`` are the rows' ``reward`` (normalized, unweighted),
         *prompt_ids* ``[B]`` the prompt of each, *weights* ``[C]`` the trainer's
@@ -83,6 +86,38 @@ class BaseRollout[G](BaseModel):
     async def score(self, ctx: "RewardContext", group: G, /) -> list[Row]:
         """Rewards only: the rows to train on, their rewards set by :func:`write`."""
         raise NotImplementedError(f"{type(self).__name__} does not implement score().")
+
+
+@dataclass(slots=True)
+class Advantages:
+    """A program's advantages with the rows it excludes from training."""
+
+    values: Tensor
+    """``[B]`` the advantage of every row."""
+    loss_weights: Tensor | None = None
+    """``[B]`` in ``[0, 1]``, the share of its loss each row contributes; None
+    for all ones. The trainer writes it to the row as
+    :data:`~flow_control.data.LOSS_WEIGHT`. An advantage of 0 is a row the
+    objective still trains on (under NFT a pull to the old policy, under SIFR
+    the trust region); a weight of 0 is a row it does not: the row is forwarded
+    like any other, so every rank keeps equal item counts, and contributes
+    nothing."""
+
+
+def as_advantages(result: "Tensor | Advantages") -> Advantages:
+    """What :meth:`BaseRollout.advantages` returned, as :class:`Advantages`."""
+    if not isinstance(result, Advantages):
+        return Advantages(values=result)
+    if result.loss_weights is not None and (
+        result.loss_weights.shape != result.values.shape
+        or result.loss_weights.min() < 0
+        or result.loss_weights.max() > 1
+    ):
+        raise ValueError(
+            "Advantages.loss_weights must be one value in [0, 1] per row; got shape "
+            f"{tuple(result.loss_weights.shape)} for {tuple(result.values.shape)} rows."
+        )
+    return result
 
 
 # Members register at their definition sites via ``@rollout_registry.register(tag)``.
@@ -277,5 +312,19 @@ if __name__ == "__main__":
         assert torch.equal(got, estimator(rewards, prompt_ids, weights, eps=0.5))
     grpo = PointwiseRollout.model_construct(use_global_std=False)
     assert torch.equal(grpo.advantages(rewards, prompt_ids, weights, {}), own)
+
+    # as_advantages: a bare tensor trains every row; weights must fit the rows.
+    plain = as_advantages(adv)
+    assert plain.values is adv and plain.loss_weights is None
+    kept = torch.ones(G * K)
+    kept[0] = 0.0
+    assert as_advantages(Advantages(adv, kept)).loss_weights is kept
+    for bad in (torch.ones(G * K - 1), torch.full((G * K,), 2.0)):
+        try:
+            as_advantages(Advantages(adv, bad))
+        except ValueError as exc:
+            print(f"[green]rejected:[/] {exc}")
+        else:
+            raise AssertionError(f"loss_weights {bad.shape} must be rejected")
 
     print("[green]rollouts.base self-test passed[/green]")
