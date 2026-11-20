@@ -12,7 +12,6 @@
 
   "train_micro_batch_size": 4,
 
-  "gradient_checkpointing": false,
   "rollout_storage_device": "device",
 
   "num_prompts_per_epoch": 48,
@@ -43,8 +42,8 @@
   "max_checkpoints": 10,
 
   "model": {
-    "arch": "sd3",
-    "type": "base",
+    "type": "sd3",
+    "gradient_checkpointing": "none",
     "micro_batch_size": 4,
     "variants": {
       "default": { "type": "lora", "rank": 32, "alpha": 64, "init": "gaussian" },

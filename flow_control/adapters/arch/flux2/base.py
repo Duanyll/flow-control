@@ -26,7 +26,7 @@ class Flux2Batch(Batch):
     """`[B, N, 4]` Used for adding positional embeddings to the image embeddings."""
 
 
-@adapter_registry.register("flux2_base")
+@adapter_registry.register("flux2")
 class Flux2Adapter[TBatch: Flux2Batch](
     BaseModelAdapter[Flux2Transformer2DModel, TBatch]
 ):
@@ -41,8 +41,11 @@ class Flux2Adapter[TBatch: Flux2Batch](
         "txt_ids",
         "img_ids",
     )
-    arch: Literal["flux2"] = "flux2"
-    type: Literal["base"] = "base"
+    dynamic_dims = {  # sequence dims under compile; the text stays padded to a fixed length
+        "Flux2TransformerBlock": {"hidden_states": 1, "image_rotary_emb": 0},
+        "Flux2SingleTransformerBlock": {"hidden_states": 1, "image_rotary_emb": 0},
+    }
+    type: Literal["flux2"] = "flux2"
 
     hf_model: HfModelLoader[Flux2Transformer2DModel] = HfModelLoader(
         library="diffusers",

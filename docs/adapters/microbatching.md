@@ -11,7 +11,7 @@ Microbatching runs several logical samples in one physical forward. It improves 
   "train_batch_size": 4608,     // logical items per optimizer update, summed over ranks
   "train_micro_batch_size": 4,  // logical items per backward, per rank
   "model": {
-    "arch": "sd3", "type": "base",
+    "type": "sd3",
     "micro_batch_size": 4       // logical samples per physical forward: rollout, validation, training
   }
 }
@@ -20,7 +20,7 @@ Microbatching runs several logical samples in one physical forward. It improves 
 ### A large model
 
 ```jsonc
-"model": {"arch": "qwen", "type": "base"} // "micro_batch_size": 1: one forward per logical sample
+"model": {"type": "qwen"} // "micro_batch_size": 1: one forward per logical sample
 ```
 
 `model.micro_batch_size` bounds physical forwards, counted after branch and tile expansion. The Executor also uses it to decide how many sampling runs to keep in flight ([../sampler/runtime.md](../sampler/runtime.md)). `train_micro_batch_size` is a trainer field ([../training/trainers.md](../training/trainers.md)). It bounds the logical items whose autograd state one backward holds; their forwards are still chunked by `micro_batch_size`.
@@ -118,6 +118,11 @@ flowchart LR
 ```
 
 Such an adapter builds position ids per logical segment, prevents cross-sample attention (block-diagonal masks or varlen metadata), and treats the text, target and reference streams of one sample as a single model-specific topology. Each stream is not packed separately. It keeps the collective rules below by reusing `_sync_max`, `_forward_dummy` and `_share_dummy`.
+
+- Varying length alone needs none of this: under compile the sequence dims are dynamic ([parallelize.md](parallelize.md#variable-sequence-length)). Padding and packing exist to put samples of different lengths into one physical forward.
+- A key-padding mask takes SDPA off its flash kernel. A varlen layout that makes each sample's padding its own segment (`cu_seqlens = [0, S₀, L, L + S₁, 2L]` for two samples padded to `L`) keeps a flash kernel (`flash_attn_varlen_func`, `torch.nn.attention.varlen.varlen_attn`). Pad tokens then attend only to each other, so no row is fully masked and their gradient is exactly zero.
+- Under compile, FA2's varlen call needs distinct `cu_seqlens_q` and `cu_seqlens_k` tensors: Dynamo rejects one tensor passed twice to its autograd function.
+- A FlexAttention mask that closes over a length as a Python int recompiles for every length; pass lengths as tensors.
 
 ## Extension points and core contracts
 
