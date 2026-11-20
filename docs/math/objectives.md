@@ -126,6 +126,8 @@ $$
 
 $A_b$ is not clipped here. Each loss clamps it with its own `adv_clip_max`, $\tilde{A}_b = \mathrm{clamp}(A_b, -A_{\max}, A_{\max})$. Every rank keeps the slice of its own rollouts.
 
+A program may also return a loss weight $w_b \in [0, 1]$ per rollout (`Advantages.loss_weights`). The endpoint and GRPO losses multiply each item's $\ell_j$ by its rollout's $w_b$ and still average over all items, so $w_b = 0$ removes the rollout from the update, which $A_b = 0$ does not under an objective with a proximal term.
+
 ### Rollout metrics
 
 `_compute_advantages` logs, over the B gathered rollouts:

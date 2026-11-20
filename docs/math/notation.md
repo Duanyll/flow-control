@@ -90,6 +90,7 @@ The symbols of every formula in `math/` and the code names they stand for. [samp
 | r_b | reward vector of rollout b, C columns | `row["reward"]` (normalized), `row["reward_raw"]` |
 | ω | reward column weights, C values | `rollout.weights`, `_reward_weights()` |
 | A_b | advantage of rollout b | `advantages[b]`, `point["advantage"]` |
+| w_b | loss weight of rollout b in [0, 1]; 1 unless the rollout program excludes it | `Advantages.loss_weights`, `row[LOSS_WEIGHT]` |
 | A_max | advantage clip | `adv_clip_max` |
 | ρ | importance ratio exp(log p_θ − log p_θ_old) | `ratio` |
 | ε_clip | ratio clip range | `clip_range` |
