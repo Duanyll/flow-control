@@ -97,7 +97,7 @@ class RolloutMixin(RunnerMixin, LoggingMixin, BaseTrainer, BaseModel):
     rollout_dump: bool = False
     """
     Also write every epoch's per-rollout rewards (key, raw and normalized
-    components, combined reward, advantage) as JSON lines to
+    components, combined reward, advantage, loss weight) as JSON lines to
     ``<run_dir>/rollout_rows/step_XXXXXXX.jsonl`` on rank 0, for offline
     per-row analysis; ``rollout/*`` only logs aggregates.
     """

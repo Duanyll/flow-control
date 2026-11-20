@@ -104,8 +104,8 @@ class GrpoTrainer(RolloutTrainerBase[GrpoTrainItem]):
         mean: torch.Tensor,
         std_dev: torch.Tensor,
         ref_mean: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Compute GRPO loss.
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Compute GRPO loss and its ``train/*`` metrics.
 
         L = E[max(-adv * ratio, -adv * clip(ratio, 1-eps, 1+eps))] + beta * KL
         """
@@ -144,8 +144,7 @@ class GrpoTrainer(RolloutTrainerBase[GrpoTrainItem]):
             metrics["train/kl_loss"] = kl_loss.detach()
 
         metrics["train/loss"] = loss.detach()
-        self.log_aggregated_metrics(metrics)
-        return loss
+        return loss, metrics
 
     def _point(self, row: Row, timestep_idx: int) -> Row:
         """The recorded step as a row of its own, on the device, its chain
@@ -180,8 +179,11 @@ class GrpoTrainer(RolloutTrainerBase[GrpoTrainItem]):
         if self.kl_beta > 0:
             with torch.no_grad(), self.model.use_variant("ref"):
                 ref_means = [output.mean for output in self._replay(points)]
-        losses = [
-            self.grpo_loss(
+        losses: list[torch.Tensor] = []
+        for item, point, output, ref_mean in zip(
+            items, points, outputs, ref_means, strict=True
+        ):
+            loss, metrics = self.grpo_loss(
                 log_prob=output.log_prob,
                 old_log_prob=point["log_prob"],
                 advantages=advantages[item.rollout_idx].to(device=self.device),
@@ -189,9 +191,8 @@ class GrpoTrainer(RolloutTrainerBase[GrpoTrainItem]):
                 std_dev=output.std_dev,
                 ref_mean=ref_mean,
             )
-            * loss_weight(rows[item.rollout_idx])
-            for item, point, output, ref_mean in zip(
-                items, points, outputs, ref_means, strict=True
-            )
-        ]
+            weight = loss_weight(rows[item.rollout_idx])
+            if weight > 0:  # an excluded row's metrics describe nothing trained on
+                self.log_aggregated_metrics(metrics)
+            losses.append(loss * weight)
         return torch.stack(losses).mean()

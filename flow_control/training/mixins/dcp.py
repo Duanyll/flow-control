@@ -126,12 +126,7 @@ class CheckpointingMixin(DcpMixin):
         self.maybe_save_rolling(step)
 
     def save_archival(self, step: int) -> None:
-        path = self.get_checkpoint_dir(step)
-        if os.path.exists(os.path.join(path, ".metadata")):
-            # A resume passes the boundary it was saved at once more.
-            logger.info(f"Archival checkpoint {path} exists; not rewriting it.")
-            return
-        self.save_dcp_checkpoint(path)
+        self.save_dcp_checkpoint(self.get_checkpoint_dir(step))
         self.rotate_archival_maybe()
 
     def save_rolling(self, step: int) -> None:
@@ -340,11 +335,5 @@ if __name__ == "__main__":
         assert sorted(n for n in os.listdir(root) if n.startswith("rolling_step_")) == [
             "rolling_step_0000090"
         ], "rolling rotation should keep only newest"
-
-        # An archival dir with .metadata is not rewritten (a resume passes its
-        # boundary again); a real save would add .distcp files.
-        _make_ckpt(root, "step_0000100")
-        mixin.save_archival(100)
-        assert os.listdir(os.path.join(root, "step_0000100")) == [".metadata"]
 
     rprint("[green]CheckpointingMixin retention smoke test passed.[/green]")

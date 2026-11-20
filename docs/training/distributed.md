@@ -116,7 +116,7 @@ sequenceDiagram
 - Prompt counts per rank are equal: `num_prompts_per_epoch % world_size == 0` and `ids[rank::world_size]`.
 - Row counts per rank are equal. Planner padding guarantees this for SFT, validation and inference ([data](../data/data.md)). A padding row joins every collective and contributes nothing.
 - Forward and backward counts per optimizer update are equal. `_build_train_plan` gives every rank the same item count (checked in `iter_micro_updates`). Under autograd, dummy forwards join the graph with weight 0, so a training call needs at least one real item on every rank.
-- A rollout program's `score` returns exactly `k` rows per group. This is unchecked: `_compute_advantages` all-gathers `[B_local, C]` tensors that must have equal shapes, and it slices its own advantages at `rank * B_local`.
+- A rollout program's `score` returns exactly `members_per_prompt(k)` rows per group. This is unchecked: `_compute_advantages` all-gathers `[B_local, C]` tensors that must have equal shapes, and it slices its own advantages at `rank * B_local`.
 - A decision from rank-local state is reduced before anyone acts on it. Examples: `_agree_rolling` uses rank 0's clock, `resolve_run_context` uses rank 0's run id, and the Runner reduces its flags.
 
 ### Failures

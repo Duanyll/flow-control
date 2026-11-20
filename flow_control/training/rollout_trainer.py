@@ -97,12 +97,14 @@ class RolloutTrainerBase[ItemT: RolloutIndexedItem](
     sampled it (``rollout/policy_lag``)."""
     checkpoint_rollouts: bool = False
     """Keep the scored batch the epoch is about to train on in its checkpoint
-    (the rows, with their rollout latents), so a resume continues exactly where
-    the run was. Off: a resume samples that batch again (same prompts and noise)
-    under the restored weights, one epoch newer than the ones that sampled it,
-    and waits for its rewards. Either way the batches in flight at the save are
-    dropped and sampled again on resume, under the same weights as the first
-    time: a checkpoint is written before its epoch trains."""
+    (the rows, with their rollout latents), so the resume trains on the rows
+    the run would have. Off: a resume samples that batch again (same prompts
+    and noise) under the restored weights, ``N`` epochs newer than the ones
+    that sampled it, and waits for its rewards. Either way the batches in
+    flight at the save are dropped and sampled again under the restored
+    weights. A checkpoint is written before its epoch trains, so with ``N = 1``
+    these are the weights that sampled the one in flight; with ``N >= 2`` the
+    older batches in flight come back sampled by newer weights."""
 
     clip_grad_norm: float = 1.0
     """Gradient-norm clip before each optimizer step; ``0.0`` disables it."""
@@ -130,6 +132,9 @@ class RolloutTrainerBase[ItemT: RolloutIndexedItem](
     _training_batch: PendingRollouts | None = PrivateAttr(default=None)
     """The scored batch the current epoch trains on, between its wait and its
     training step: what a checkpoint may keep."""
+    _resumed_epoch: int | None = PrivateAttr(default=None)
+    """The epoch the loaded checkpoint was written in, whose boundary is not
+    saved again."""
 
     @model_validator(mode="after")
     def check_validation_scorer(self) -> Self:
@@ -229,10 +234,10 @@ class RolloutTrainerBase[ItemT: RolloutIndexedItem](
                 f"{state['world_size']} ranks; resume it on "
                 f"{state['world_size']} ranks, not {self.world_size}."
             )
-        if state["count"] > 1:
+        if state["count"] > max(1, self.rollout_lookahead):
             raise ValueError(
-                f"The checkpoint holds {state['count']} rollout batches; a checkpoint "
-                "keeps at most the one its epoch trains on."
+                f"The checkpoint holds {state['count']} scored rollout batches, more "
+                f"than rollout_lookahead ({self.rollout_lookahead}) keeps in flight."
             )
         batches = torch.load(
             io.BytesIO(state[str(self.rank)]),
@@ -263,7 +268,7 @@ class RolloutTrainerBase[ItemT: RolloutIndexedItem](
             )
         self._scheduler.load_state_dict(state_dict["scheduler"])
         self._current_step = state_dict["current_step"]
-        self._current_epoch = state_dict.get("current_epoch", 0)
+        self._current_epoch = self._resumed_epoch = state_dict.get("current_epoch", 0)
         self._load_rollouts(state_dict["rollouts"])
         self.load_rng_state_dict(state_dict["rng"])
 
@@ -345,9 +350,10 @@ class RolloutTrainerBase[ItemT: RolloutIndexedItem](
             self._check_rollouts(rows)
             # The clean boundary: the weights are the previous epoch's, this
             # batch is scored, and nothing waits on the batches in flight, which
-            # a resume samples again under these same weights.
+            # a resume samples again under these weights.
             self._training_batch = pending
-            if epoch > 0:  # epoch 0's weights are the seed checkpoint
+            # Epoch 0's weights are the seed; the resumed epoch's, the checkpoint.
+            if epoch not in (0, self._resumed_epoch):
                 self.save_maybe(self._current_step, progress=epoch)
             advantages = self._compute_advantages(rows, step=self._current_step)
 

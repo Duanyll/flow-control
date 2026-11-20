@@ -131,7 +131,7 @@ One JSON object per metric per emit, written by rank 0, line-buffered:
 | Option | File | Writer | Content |
 |---|---|---|---|
 | `profile_dump` | `reward_profiles/epoch<EEEEE>_rank<r>.json` | every rank, per trained batch | `epoch`, `policy_version`, `step`, `wait_at_train_s`, and the remote requests' raw `perf_counter` times `submit` / `done` (`done` 0.0: still pending) |
-| `rollout_dump` | `rollout_rows/step_<SSSSSSS>.jsonl` | rank 0, per trained batch | one line per rollout of all ranks: `step`, `key`, `raw` / `normalized` (`{label: value}` over `_reward_labels()`), `weights`, `combined` (Σ weight × normalized), `advantage` |
+| `rollout_dump` | `rollout_rows/step_<SSSSSSS>.jsonl` | rank 0, per trained batch | one line per rollout of all ranks: `step`, `key`, `raw` / `normalized` (`{label: value}` over `_reward_labels()`), `weights`, `combined` (Σ weight × normalized), `advantage`, `loss_weight` |
 
 Both carry the optimizer step at which the batch's training starts, the step its `rollout/*` metrics are logged at.
 
@@ -141,7 +141,7 @@ Both carry the optimizer step at which the batch's training starts, the step its
 |---|---|---|
 | `train/loss`, `train/lr`, `train/grad_norm` | SFT, after each optimizer step | `lr`: the rate the step applied; `grad_norm`: total norm before clipping |
 | `train/<metric>` | RL, `flush_aggregated_metrics` after each optimizer step | all RL trainers: `lr`, `grad_norm` as in SFT; GRPO: `loss`, `policy_loss`, `ratio_mean`, `approx_kl`, `clipfrac`, `kl_loss`; endpoint trainers: the objective's `LossOutput.metrics` |
-| `rollout/reward_mean`, `rollout/reward_std`, `rollout/reward_group_std`, `rollout/adv_abs_mean` | `_compute_advantages` | over all ranks' rollouts; reward = Σ `_reward_weights()` × `row["reward"]`; `group_std`: mean over prompts of the within-prompt std |
+| `rollout/reward_mean`, `rollout/reward_std`, `rollout/reward_group_std`, `rollout/adv_abs_mean`, `rollout/trained_fraction` | `_compute_advantages` | over all ranks' rollouts; reward = Σ `_reward_weights()` × `row["reward"]`; `group_std`: mean over prompts of the within-prompt std; `trained_fraction`: share of rollouts with loss weight > 0 |
 | `rollout/raw/<label>_{mean,std,group_std}`, `rollout/normalized/<label>_{mean,std}` | `_compute_advantages` | one set per `_reward_labels()` entry |
 | `rollout/policy_lag` | `_finish_rollouts` | epochs between sampling and training a batch ([rollouts](rollouts.md#n-step-off)) |
 | `val/*`, `val/<variant>/*` | `validate_and_log` | `reward_mean`, `reward_std`, `raw/<label>_{mean,std}`, `normalized/<label>_{mean,std}`; the first `validation_variants` entry is unsuffixed; only with a scorer |
@@ -184,7 +184,7 @@ The contrib `VaeTrainer` defines its own keys.
 
 - Frozen weights outside the variant modules, the base transformer under LoRA, are not saved. Resume and inference with `checkpoint_dir` first load the base weights (`load_transformer_from_seed`, from `seed_checkpoint_dir` or pretrained), then the checkpoint over them.
 - Loading is partial: a key missing from the checkpoint keeps its loaded value; a missing `cursor` restarts the prompt plan with a warning; a missing `rng` is skipped.
-- An RL checkpoint is written before its epoch trains (`_run_epoch`), so its `transformer` is the previous epoch's weights and `current_epoch` the epoch about to train. The batch about to train is saved with `checkpoint_rollouts`; the batches sampled ahead (`rollout_lookahead`) never are, and a resume samples what is missing again ([rollouts](rollouts.md#n-step-off)). `save_archival` leaves an existing `step_*` alone, so the resume's pass over the same boundary does not rewrite it.
+- An RL checkpoint is written before its epoch trains (`_run_epoch`), so its `transformer` is the previous epoch's weights and `current_epoch` the epoch about to train. The batch about to train is saved with `checkpoint_rollouts`; the batches sampled ahead (`rollout_lookahead`) never are, and a resume samples what is missing again ([rollouts](rollouts.md#n-step-off)). The resumed epoch does not save again at the boundary it was loaded from.
 - Per-rank state needs a key per rank: DCP keeps one copy of each non-tensor entry, so an entry shared by every rank would restore one rank's value on all of them. A rank missing from the checkpoint keeps its own `rng` entry.
 
 ### Tiers

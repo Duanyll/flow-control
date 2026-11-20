@@ -108,14 +108,16 @@ def as_advantages(result: "Tensor | Advantages") -> Advantages:
     """What :meth:`BaseRollout.advantages` returned, as :class:`Advantages`."""
     if not isinstance(result, Advantages):
         return Advantages(values=result)
-    if result.loss_weights is not None and (
-        result.loss_weights.shape != result.values.shape
-        or result.loss_weights.min() < 0
-        or result.loss_weights.max() > 1
-    ):
+    weights = result.loss_weights
+    if weights is not None and weights.shape != result.values.shape:
         raise ValueError(
-            "Advantages.loss_weights must be one value in [0, 1] per row; got shape "
-            f"{tuple(result.loss_weights.shape)} for {tuple(result.values.shape)} rows."
+            "Advantages.loss_weights must hold one value per row; got shape "
+            f"{tuple(weights.shape)} for {tuple(result.values.shape)} rows."
+        )
+    if weights is not None and (weights.min() < 0 or weights.max() > 1):
+        raise ValueError(
+            "Advantages.loss_weights must lie in [0, 1]; got values in "
+            f"[{weights.min().item():.4g}, {weights.max().item():.4g}]."
         )
     return result
 

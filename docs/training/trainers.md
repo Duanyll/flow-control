@@ -242,11 +242,12 @@ def optimizer_step(model, optimizer, scheduler, clip_grad_norm) -> dict[str, flo
 
 ```python
 def _run_epoch(self) -> None:  # RolloutTrainerBase
-    if epoch + self.rollout_lookahead < self.train_epochs:
-        self._launch_rollouts(epoch + self.rollout_lookahead)  # sampled under the current weights (n-step-off: rollouts.md)
+    next_batch = epoch + len(self._pending_rollouts)  # epoch + N, unless a resume restored the batch to train on
+    if next_batch <= epoch + self.rollout_lookahead and next_batch < self.train_epochs:
+        self._launch_rollouts(next_batch)  # sampled under the current weights (n-step-off: rollouts.md)
     rows = self._finish_rollouts(self._pending_rollouts.popleft())  # rewards in, list[Row]
     self._check_rollouts(rows)
-    if epoch > 0:
+    if epoch not in (0, self._resumed_epoch):
         self.save_maybe(self._current_step, progress=epoch)  # before training: the previous epoch's weights (rollouts.md#n-step-off)
     advantages = self._compute_advantages(rows, step=self._current_step)  # gathered over ranks; this rank's slice
     self._train_on_rollouts(rows, advantages)
