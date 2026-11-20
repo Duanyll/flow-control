@@ -58,9 +58,9 @@ An experiment that fits one of these needs no design discussion. Unpublished wor
 | Per-draw augmentation | `processor.resample` override | [data](data/data.md) |
 | A sampling method | Any `BaseNode`; or `trajectory_registry` / `transition_registry` / `prediction_registry` / `shift_registry` | [nodes](sampler/nodes.md) |
 | A reward model | `scorer_registry` / `judge_registry` + a placement; MLLM rewards go to contrib | [rewards](rewards/rewards.md) |
-| A way to combine rewards, anchors, gates | `rollout_registry` program | [rollouts](training/rollouts.md) |
+| A way to combine rewards, anchors, gates, or to turn them into advantages | `rollout_registry` program | [rollouts](training/rollouts.md) |
 | A loss on rollout endpoints | `objective_registry` | [trainers](training/trainers.md) |
-| Advantages, re-noising, SFT weightings | `advantage_registry`, `train_timesteps_registry`, `timestep_weighting_registry`, `loss_weighting_registry` | [trainers](training/trainers.md) |
+| Re-noising, SFT weightings | `train_timesteps_registry`, `timestep_weighting_registry`, `loss_weighting_registry` | [trainers](training/trainers.md) |
 | A new trainer | `trainer_registry`, composed from the mixins | [trainers](training/trainers.md) |
 | A serving task UI | `task_template_registry` | [serving](scripts/serving.md) |
 

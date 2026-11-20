@@ -103,7 +103,7 @@ sequenceDiagram
 | Rollout programs' `sample` / `score`, every `ctx` coroutine, `RemoteReward.run_one` | reward loop | Not the main thread; progress follows remote I/O and differs per rank. |
 | `prepare` (`prepare_row`, online encoding), `LocalReward.run_batch`, `Runner._start` / `_decode` / `_snapshot` | main, around the round's collectives | Counts are per rank. Encoders, VAE and reward models load per rank and are never sharded. |
 | Sampler node generators, observers (`record`, `keep_sigmas`), `RootFrame.on_call` | main, inside `Executor` | They yield `ModelCall`s; the Executor owns the forwards ([nodes](../sampler/nodes.md)). |
-| `objective.compute`, `advantage.compute`, `train_timesteps.draw`, `_build_train_plan`, `update_variants` | main | Local tensor math; the EMA lerp runs on local shards. |
+| `objective.compute`, `rollout.advantages`, `train_timesteps.draw`, `_build_train_plan`, `update_variants` | main | Local tensor math; the EMA lerp runs on local shards. |
 | The body of `for ... in pending.as_completed()` | main | Each rank receives a different number of groups per round. |
 | `@main_process_only`: `init_tracker`, `finish_tracker`, `rotate_archival_maybe`, `rotate_rolling_maybe` | rank 0 | Only one rank calls them. |
 | `rollout_dump` (rank 0), `profile_dump` (per rank) | main | File writes only. |

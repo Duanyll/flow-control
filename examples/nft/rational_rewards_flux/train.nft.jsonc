@@ -71,6 +71,10 @@
   // FF num_inference_steps 20, time_shift 3.0; FF guidance_scale = 1.0 -> no cfg node.
   "rollout": {
     "type": "pointwise",
+    // Single reward component, so FF's gdpo degenerates to per-group normalize
+    // (its batch-norm is a no-op for one component). per_prompt with per-group
+    // std is numerically equivalent here and matches FF global_std=false.
+    "use_global_std": false,
     "sampler": { "type": "grid", "steps": 20, "shift": 3.0 },
     "reward": {
       "type": "rational_rewards_t2i",
@@ -86,14 +90,6 @@
       "max_retries": 5,
       "aspects": ["text_faithfulness", "physical_quality", "text_rendering"],
     },
-  },
-
-  // Single reward component, so FF's gdpo degenerates to per-group normalize
-  // (its batch-norm is a no-op for one component). per_prompt with per-group
-  // std is numerically equivalent here and matches FF global_std=false.
-  "advantage": {
-    "type": "per_prompt",
-    "use_global_std": false,
   },
 
   "optimizer_config": {

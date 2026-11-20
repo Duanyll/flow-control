@@ -142,6 +142,15 @@ class BaseRollout[G](BaseModel):  # rollout_registry; flow_control/training/roll
     def weights(self) -> list[float]:  # per component; 0 logs a component only
         return self.reward.weights
 
+    @property
+    def advantage_fields(self) -> set[str]:  # row fields advantages() reads, gathered from every rank
+        return set()
+
+    def advantages(self, rewards: Tensor, prompt_ids: Tensor, weights: Tensor, fields: dict[str, list]) -> Tensor:
+        # rewards [B, C] (row["reward"]) and prompt_ids [B] of all ranks' rollouts in rank order;
+        # weights [C] = the trainer's _reward_weights(); fields[name]: B values of row[name]; -> [B]
+        return per_prompt_advantages(rewards, prompt_ids, weights)  # centred per prompt, over the batch std
+
     async def sample(self, ctx: SampleContext, /) -> G: ...  # every model call of the group
     async def score(self, ctx: RewardContext, group: G, /) -> list[Row]: ...  # rewards only
 
@@ -151,6 +160,10 @@ def write(rows: list[Row], raw: Tensor, normalized: Tensor) -> None: ...  # [N, 
 
 @rollout_registry.register("pointwise")
 class PointwiseRollout(BaseRollout[list[Row]]):
+    advantage: Literal["per_prompt", "global", "gdpo"] = "per_prompt"  # advantages() picks the estimator
+    use_global_std: bool = True  # per_prompt: batch std; False: the group's std (GRPO)
+    eps: float = 1e-4
+
     async def sample(self, ctx: SampleContext) -> list[Row]:
         return await ctx.rollouts()
 
@@ -430,7 +443,7 @@ The report layout is in [formats](../data/formats.md#inference-report). A valida
 
 **Extension points**
 
-- A rollout program is a `BaseRollout[G]` registered in `rollout_registry`. It implements `sample` (every model call, through `ctx.start` / `admit` / `decode` / `rollouts`) and `score` (rewards only, through `ctx.run`; `write` sets `reward_raw` / `reward`), and overrides `labels` / `weights` when it adds components. It declares judge or scorer fields of its own and reuses `schedule` / `preferences` / `win_rates`. Randomness comes from `ctx.seed(...)` and row generators.
+- A rollout program is a `BaseRollout[G]` registered in `rollout_registry`. It implements `sample` (every model call, through `ctx.start` / `admit` / `decode` / `rollouts`) and `score` (rewards only, through `ctx.run`; `write` sets `reward_raw` / `reward`), and overrides `labels` / `weights` when it adds components, and `advantages` (with `advantage_fields`) when its rows need another advantage rule than the per-prompt default. It declares judge or scorer fields of its own and reuses `schedule` / `preferences` / `win_rates`. Randomness comes from `ctx.seed(...)` and row generators.
 - Core holds only published programs (`pointwise`, `round_robin`). Anchors, gates, online EMA anchors and similar programs live in `flow_control/contrib/<name>/` or `local/`, loaded through `imports` ([config plugins](../overview/config-plugins.md)), and are edited per experiment rather than made configurable.
 - A program that calls the DiT another way gives the executor different generators through `ctx.start` / `admit` / `decode`. It needs no new core primitive.
 - A new sampling consumer (a trainer phase, an evaluation) calls `Runner.submit` with its own `sample` / `score` and drives the result from the main thread on every rank.

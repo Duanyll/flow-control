@@ -98,13 +98,13 @@ The extra half game is a tie with itself, so over all K(K − 1)/2 pairs this is
 
 ### Advantage estimators
 
-`RolloutMixin._compute_advantages` (`mixins/rollout.py`) gathers $r_b$ of all B = M·K rollouts from every rank and groups them by prompt, so $b' \sim b$ runs over the K rollouts of b's prompt. With the combined reward
+`RolloutMixin._compute_advantages` (`mixins/rollout.py`) gathers $r_b$ of all B = M·K rollouts from every rank, plus the row fields the program lists in `advantage_fields`, and groups them by prompt, so $b' \sim b$ runs over the K rollouts of b's prompt. With the combined reward
 
 $$
 R_b = \sum_{c=1}^{C} \omega_c\, r_{b,c}
 $$
 
-each `advantage_registry` member (`advantage.py`) computes $A_b$, with $\epsilon_A$ = `eps` ($10^{-4}$).
+the rollout program's `advantages(rewards, prompt_ids, weights, fields)` (`rollouts/base.py`) computes $A_b$. `BaseRollout`'s default is `per_prompt` with the std over all B rollouts and $\epsilon_A = 10^{-4}$; a program overrides it when its rows need another rule. `pointwise` and `round_robin` choose with `rollout.advantage` (`per_prompt`, `global`, `gdpo`), `rollout.use_global_std` and `rollout.eps` ($\epsilon_A$).
 
 **`per_prompt`** (default). With `use_global_std` (default) the denominator is the std over all B rollouts; without it, the group's own std (GRPO, Shao et al., 2024):
 

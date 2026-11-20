@@ -25,7 +25,6 @@ from flow_control.training.rollouts import Pending, Rollout
 from flow_control.utils.logging import get_logger
 from flow_control.utils.tensor import deep_cast_float_dtype
 
-from ..advantage import Advantage, PerPromptAdvantage
 from .base import BaseTrainer
 from .logging import LoggingMixin
 from .runner import RunnerMixin
@@ -88,7 +87,6 @@ class RolloutMixin(RunnerMixin, LoggingMixin, BaseTrainer, BaseModel):
     ``"cpu"`` reduces accelerator memory pressure. ``"device"`` keeps rollout
     tensors on the current training device to avoid host-device transfers.
     """
-    advantage: Advantage = PerPromptAdvantage()
     profile_dump: bool = False
     """
     Also write every finished batch's raw reward submit/done timestamps as one
@@ -303,12 +301,17 @@ class RolloutMixin(RunnerMixin, LoggingMixin, BaseTrainer, BaseModel):
         dist.all_gather(gathered_raw_rewards_list, local_raw_rewards)
         gathered_raw_rewards = torch.cat(gathered_raw_rewards_list, dim=0)
 
-        local_keys = [row[KEY] for row in rows]
-        all_keys_nested: list[Any] = [None] * world_size
-        dist.all_gather_object(all_keys_nested, local_keys)
-        all_keys: list[str] = []
-        for key_list in all_keys_nested:
-            all_keys.extend(key_list)
+        # Keys, and the row fields the program's advantages() reads, in rank order.
+        local_fields = {
+            name: [row[name] for row in rows] for name in self.rollout.advantage_fields
+        }
+        gathered: list[Any] = [None] * world_size
+        dist.all_gather_object(gathered, ([row[KEY] for row in rows], local_fields))
+        all_keys: list[str] = [key for keys, _ in gathered for key in keys]
+        fields = {
+            name: [value for _, part in gathered for value in part[name]]
+            for name in local_fields
+        }
 
         unique_keys = list(dict.fromkeys(all_keys))
         key_to_id = {k: i for i, k in enumerate(unique_keys)}
@@ -322,7 +325,9 @@ class RolloutMixin(RunnerMixin, LoggingMixin, BaseTrainer, BaseModel):
             device=gathered_rewards.device,
             dtype=gathered_rewards.dtype,
         )
-        advantages = self.advantage.compute(gathered_rewards, prompt_ids, weights)
+        advantages = self.rollout.advantages(
+            gathered_rewards, prompt_ids, weights, fields
+        )
 
         # Log aggregate reward plus per-component raw/normalized stats. The
         # ``group_std`` entries are the mean over prompts of the within-group

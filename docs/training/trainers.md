@@ -49,12 +49,12 @@ A trainer is the config model that `launch.type` selects from `trainer_registry`
       "transition": {"type": "euler", "eta": 0.7, "prediction": {"type": "cfg", "scale": 4.5}} // eta > 0: steps to replay
     },
     "reward": {"type": "pickscore"}
+    // "advantage": "per_prompt", "use_global_std": true, // or "global", "gdpo" (the program computes advantages)
   },
   "train_predictor": {"type": "cfg", "scale": 4.5}, // replays each recorded step; repeat the rollout's prediction
   "train_batch_size": 5760,        // (rollout, recorded step) items per update, over all ranks
   "train_micro_batch_size": 4,
   // "num_inner_epochs": 1,
-  // "advantage": {"type": "per_prompt", "use_global_std": true}, // or "global", "gdpo"
   "kl_beta": 0.01,                 // > 0 reads the "ref" variant
   // "clip_range": 1e-4, "adv_clip_max": 5.0,
   "model": {
@@ -160,7 +160,7 @@ flowchart LR
 | `RunnerMixin` | the run-long `Runner`, closed in `cleanup` ([rollouts](rollouts.md)) | |
 | `LoggingMixin` | run identity, Trackio and `metrics.jsonl`, the collective `log_*` methods ([outputs](outputs.md)) | `experiment_name`, `runs_root`, `run_id`, `attempt_id`, `trackio_project`, `trackio_space_id`, `image_background` |
 | `ValidationMixin` | validation loader, `validate_variants` / `validate_and_log` | `validation_dataset`, `validation_sampler`, `validation_variants`, `validation_scorer`, `validation_at_start`, `validation_log_images`, `validation_log_rewards`, `validation_annotate_images`, `validation_same_seed`, `validation_num_workers` |
-| `RolloutMixin` | prompt cursor, `_start_rollouts` / `_finish_rollouts`, `_compute_advantages` | `rollout`, `num_prompts_per_epoch`, `num_rollouts_per_prompt`, `prompt_sampling`, `rollout_storage_device`, `advantage`, `profile_dump`, `rollout_dump` |
+| `RolloutMixin` | prompt cursor, `_start_rollouts` / `_finish_rollouts`, `_compute_advantages` | `rollout`, `num_prompts_per_epoch`, `num_rollouts_per_prompt`, `prompt_sampling`, `rollout_storage_device`, `profile_dump`, `rollout_dump` |
 | `MicrobatchTrainMixin` | batch arithmetic, `iter_micro_updates`, `_check_finite_loss` | `train_batch_size`, `train_micro_batch_size` |
 | `EpochLoopMixin` | step-counted loop over a `RowStream` loader (`epoch_microbatches`) | `train_steps` |
 | `DcpMixin`, `CheckpointingMixin` | DCP save / load of the trainer's `state_dict`; archival and rolling tiers; auto-resume ([outputs](outputs.md)) | `checkpoint_root`, `auto_resume`, `checkpoint_interval`, `max_checkpoints`, `rolling_checkpoint_interval_seconds` |
@@ -310,11 +310,9 @@ class AnchoredFmObjective(BaseObjective):
 
 ### Advantages, Train Timesteps, Weightings
 
-```python
-class AdvantageEstimator(BaseModel, ABC):  # advantage_registry: per_prompt, global, gdpo
-    def compute(self, rewards: Tensor, prompt_ids: Tensor, weights: Tensor) -> Tensor: ...
-    # rewards [B, C] gathered over all ranks (row["reward"], normalized, unweighted); prompt_ids [B]; weights [C]; -> [B]
+Advantages belong to the rollout program ([rollouts](rollouts.md#rollout-programs)): `_compute_advantages` gathers the batch and calls `rollout.advantages(rewards, prompt_ids, weights, fields)`; `pointwise` / `round_robin` pick `per_prompt`, `global` or `gdpo` with `rollout.advantage` ([objectives](../math/objectives.md#advantage-estimators)).
 
+```python
 class BaseTrainTimesteps(BaseModel, ABC):  # train_timesteps_registry: grid, continuous
     def draw(self, sigmas: list[float]) -> list[float]: ...
     # sigmas: the rollout's executed grid, terminal included (row["sigmas"]); the count must not depend on rank-local data
@@ -350,7 +348,7 @@ A prompt's rollouts and a validation sample are the same whatever the world size
 **Extension points**
 
 - A new loss on rollout endpoints is an objective (`objective_registry`), used through any endpoint preset. It needs no trainer.
-- New advantage normalizations go in `advantage_registry`, re-noising schedules in `train_timesteps_registry`, and SFT timestep and loss weightings in `timestep_weighting_registry` / `loss_weighting_registry`.
+- A new advantage rule is a rollout program's `advantages()` override, re-noising schedules go in `train_timesteps_registry`, and SFT timestep and loss weightings in `timestep_weighting_registry` / `loss_weighting_registry`.
 - A new RL method that is neither replay nor endpoint subclasses `RolloutTrainerBase[ItemT]`. It implements `_build_train_plan` and `_loss_batched` and overrides the hooks above. A trainer of a different shape composes mixins, registers in `trainer_registry`, and implements `run` under `@distributed_main` and `state_dict` / `load_state_dict`.
 - `flow_control/` holds published algorithms only. Unpublished objectives and trainers live in `flow_control/contrib/<name>/` or `local/<project>/` and are activated through `imports` ([repo layout](../overview/repo-layout.md)).
 

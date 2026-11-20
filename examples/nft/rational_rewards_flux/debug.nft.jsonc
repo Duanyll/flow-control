@@ -58,6 +58,7 @@
 
   "rollout": {
     "type": "pointwise",
+    "use_global_std": false,
     "sampler": { "type": "grid", "steps": 8, "shift": 3.0 },
     "reward": {
       "type": "rational_rewards_t2i",
@@ -73,11 +74,6 @@
       "max_retries": 5,
       "aspects": ["text_faithfulness", "physical_quality", "text_rendering"],
     },
-  },
-
-  "advantage": {
-    "type": "per_prompt",
-    "use_global_std": false,
   },
 
   "optimizer_config": {

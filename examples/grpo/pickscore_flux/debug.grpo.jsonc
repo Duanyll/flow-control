@@ -37,6 +37,7 @@
 
   "rollout": {
     "type": "pointwise",
+    "use_global_std": false,
     "sampler": {
       "type": "sde_window_grid",
       "steps": 6,
@@ -49,11 +50,6 @@
     "reward": {
       "type": "pickscore",
     },
-  },
-
-  "advantage": {
-    "type": "per_prompt",
-    "use_global_std": false,
   },
 
   "optimizer_config": {

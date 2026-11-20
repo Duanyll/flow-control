@@ -165,7 +165,6 @@ The smallest standalone plugin is `examples/plugins/toy.py`.
 | `trainer_registry` | `training/mixins/base.py` | `launch.type`; built-ins register in `import_builtin_trainers` | [trainers](../training/trainers.md) |
 | `objective_registry` | `training/endpoint.py` | `objective` | [trainers](../training/trainers.md) |
 | `train_timesteps_registry` | `training/train_timesteps.py` | `train_timesteps` | [trainers](../training/trainers.md) |
-| `advantage_registry` | `training/advantage.py` | `advantage` | [trainers](../training/trainers.md) |
 | `timestep_weighting_registry` | `training/weighting.py` | `timestep_weighting`, `train_timesteps.weighting` | [trainers](../training/trainers.md) |
 | `loss_weighting_registry` | `training/weighting.py` | `loss_weighting` | [trainers](../training/trainers.md) |
 | `rollout_registry` | `training/rollouts/base.py` | `rollout` | [rollouts](../training/rollouts.md) |

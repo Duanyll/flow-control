@@ -85,11 +85,6 @@
     },
   },
 
-  "advantage": {
-    "type": "per_prompt",
-    "use_global_std": true,
-  },
-
   "optimizer_config": {
     "class_name": "AdamW",
     "lr": 3e-4,
