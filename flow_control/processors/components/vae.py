@@ -30,6 +30,8 @@ PosteriorMode = Literal["mode", "sample", "distribution"]
 For Flux1 and Qwen VAEs the posterior variance is negligible in bf16, so all
 three modes fall back to ``"mode"`` internally.  Only Flux2VAE, whose VAE was
 trained differently and has significant variance, implements all three modes.
+Qwen-Image-Layered's logvar head is the exception that must stay on ``"mode"``:
+it outputs ~0 everywhere (raw std ~1), and a sample decodes to noise.
 """
 
 
