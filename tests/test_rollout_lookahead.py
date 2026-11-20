@@ -122,6 +122,16 @@ class _ScheduleProbe(_ProbeOverrides, NftTrainer):
     """Per training epoch: ``(key, reward, labels)`` of every rollout as the
     update loop saw them."""
     _emitted: list[tuple[int, dict[str, float]]] = PrivateAttr(default_factory=list)
+    _saved: dict[int, dict[str, Any]] = PrivateAttr(default_factory=dict)
+    """epoch -> the ``state_dict`` each ``save_maybe`` of ``_run_epoch`` would write."""
+
+    def save_maybe(
+        self, step: int, progress: int | None = None, force_archival: bool = False
+    ) -> None:
+        # A plain module's state dict aliases the live weights; DCP would not.
+        self._saved[self._current_epoch] = deep_apply_tensor_fn(
+            self.state_dict(), lambda t: t.clone()
+        )
 
     def _start_rollouts(self, epoch: int) -> PendingRollouts:
         store = cast(_RowStore, self._store)
@@ -316,15 +326,17 @@ class RolloutLookaheadTest(unittest.TestCase):
             trainer._prime_rollouts()
             for _ in range(2):
                 trainer._run_epoch()
-            in_flight = trainer._pending_rollouts[0]
-            self.assertEqual(in_flight.epoch, 2)
-            # A plain module's state dict aliases the live weights; DCP would not.
-            state = deep_apply_tensor_fn(trainer.state_dict(), lambda t: t.clone())
-            # The cursor already walked past batch 2's prompts; saving it as is
-            # would skip those prompts after the resume.
-            self.assertEqual(state["cursor"], in_flight.cursor_state_before)
+            batch_2 = trainer._pending_rollouts[0]
+            self.assertEqual(batch_2.epoch, 2)
+            trainer._run_epoch()
+            # Epoch 2 saves after batch 2's rewards, before training on it, with
+            # batch 3 in flight. The cursor already walked past both batches'
+            # prompts; saving it as is would skip them after the resume.
+            state = trainer._saved[2]
+            self.assertEqual(state["cursor"], batch_2.cursor_state_before)
             self.assertNotEqual(state["cursor"], trainer._cursor.state_dict())
             self.assertEqual(state["current_epoch"], 2)
+            self.assertEqual(state["rollouts"]["count"], 0)
             # The trained LoRA and every frozen variant (EMA slots, counters)
             # are in the model state; the frozen base weights are not.
             weights = state["transformer"]
@@ -340,14 +352,19 @@ class RolloutLookaheadTest(unittest.TestCase):
                 int(cast(Any, resumed_model.transformer).variant_counts.old), 2
             )
             for variant in ("default", "ema", "old"):
-                torch.testing.assert_close(
-                    _lora(resumed_model, variant), _lora(model, variant), rtol=0, atol=0
-                )
+                for part, value in _lora(resumed_model, variant).items():
+                    torch.testing.assert_close(
+                        value,
+                        weights[f"blocks.0.to_q.lora.{variant}.{part}.weight"],
+                        rtol=0,
+                        atol=0,
+                    )
             resumed._prime_rollouts()
             self._run_to_end(trainer)
             self._run_to_end(resumed)
-            # The dropped batch is re-primed as epoch 2 (lag 0, then N again)
-            # and both runs draw the same prompts from the resume point on.
+            # The dropped batch 2 is re-primed (lag 0, then N again), batch 3
+            # re-sampled under the weights that first sampled it, and both runs
+            # draw the same prompts from the resume point on.
             self.assertEqual(
                 resumed._events,
                 [
@@ -367,7 +384,8 @@ class RolloutLookaheadTest(unittest.TestCase):
         with self.subTest("resume with the in-flight batch kept"):
             # checkpoint_rollouts saves batch 2 scored: the resume trains on the
             # rows the uninterrupted run trained on, at its lag, without
-            # sampling them again; the cursor stays past batch 2's prompts.
+            # sampling them again; the cursor rewinds past batch 3's prompts
+            # only, since batch 3 is in flight and sampled again.
             config = {
                 **self.SCHEDULE_CONFIG,
                 "rollout_lookahead": 1,
@@ -375,10 +393,13 @@ class RolloutLookaheadTest(unittest.TestCase):
             }
             trainer = _make_trainer(_ScheduleProbe, config, _RowStore(8), _load())
             trainer._prime_rollouts()
-            for _ in range(2):
+            for _ in range(3):
                 trainer._run_epoch()
-            state = deep_apply_tensor_fn(trainer.state_dict(), lambda t: t.clone())
-            self.assertEqual(state["cursor"], trainer._cursor.state_dict())
+            batch_3 = trainer._pending_rollouts[0]
+            self.assertEqual(batch_3.epoch, 3)
+            state = trainer._saved[2]
+            self.assertEqual(state["cursor"], batch_3.cursor_state_before)
+            self.assertEqual(state["rollouts"]["count"], 1)
 
             resumed = _make_trainer(_ScheduleProbe, config, _RowStore(8), _load(1))
             resumed.load_state_dict(state)

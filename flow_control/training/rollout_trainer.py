@@ -96,10 +96,13 @@ class RolloutTrainerBase[ItemT: RolloutIndexedItem](
     every batch trains under a policy ``N`` epochs newer than the one that
     sampled it (``rollout/policy_lag``)."""
     checkpoint_rollouts: bool = False
-    """Keep the batches sampled ahead in the checkpoint, so a resume trains on
-    the rollouts the uninterrupted run would have; each save then waits for
-    their rewards. Off: a resume samples them again (same prompts and noise)
-    under the restored weights."""
+    """Keep the scored batch the epoch is about to train on in its checkpoint
+    (the rows, with their rollout latents), so a resume continues exactly where
+    the run was. Off: a resume samples that batch again (same prompts and noise)
+    under the restored weights, one epoch newer than the ones that sampled it,
+    and waits for its rewards. Either way the batches in flight at the save are
+    dropped and sampled again on resume, under the same weights as the first
+    time: a checkpoint is written before its epoch trains."""
 
     clip_grad_norm: float = 1.0
     """Gradient-norm clip before each optimizer step; ``0.0`` disables it."""
@@ -124,6 +127,9 @@ class RolloutTrainerBase[ItemT: RolloutIndexedItem](
     _current_epoch: int = 0
     _pending_rollouts: deque[PendingRollouts] = PrivateAttr(default_factory=deque)
     """Batches sampled but not yet trained on, oldest first."""
+    _training_batch: PendingRollouts | None = PrivateAttr(default=None)
+    """The scored batch the current epoch trains on, between its wait and its
+    training step: what a checkpoint may keep."""
 
     @model_validator(mode="after")
     def check_validation_scorer(self) -> Self:
@@ -178,16 +184,17 @@ class RolloutTrainerBase[ItemT: RolloutIndexedItem](
     # ------------------------------- Checkpointing ------------------------------ #
 
     def state_dict(self):
-        kept = list(self._pending_rollouts) if self.checkpoint_rollouts else []
+        training = [self._training_batch] if self._training_batch is not None else []
+        kept = training if self.checkpoint_rollouts else []
+        # The batches in flight, and the training batch unless kept, are sampled
+        # again on resume, so the cursor rewinds to before the oldest of them
+        # took its prompts.
+        dropped = ([] if kept else training) + list(self._pending_rollouts)
         return {
             "transformer": model_state_dict(self.model),
             "optimizer": optimizer_state_dict(self.model, self._optimizer),
-            # Dropped in-flight batches are sampled again on resume, so the
-            # cursor rewinds to before the oldest of them took its prompts.
             "cursor": (
-                self._pending_rollouts[0].cursor_state_before
-                if self._pending_rollouts and not kept
-                else self._cursor.state_dict()
+                dropped[0].cursor_state_before if dropped else self._cursor.state_dict()
             ),
             "rollouts": self._rollouts_state(kept),
             "scheduler": self._scheduler.state_dict(),
@@ -197,9 +204,8 @@ class RolloutTrainerBase[ItemT: RolloutIndexedItem](
         }
 
     def _rollouts_state(self, batches: list[PendingRollouts]) -> dict[str, Any]:
-        """The kept batches, scored, as one blob per rank: each rank holds its
-        own prompts. Waiting is collective; every rank's ``dcp.save`` calls
-        :meth:`state_dict` at the same point."""
+        """The kept batch, scored, as one blob per rank: each rank holds its own
+        prompts."""
         buffer = io.BytesIO()
         torch.save(
             [
@@ -215,18 +221,18 @@ class RolloutTrainerBase[ItemT: RolloutIndexedItem](
         }
 
     def _load_rollouts(self, state: dict[str, Any]) -> None:
-        """Restore the kept batches as scored ones (none from a checkpoint saved
-        without ``checkpoint_rollouts``)."""
+        """Restore the kept batch, scored, as the next to train on (none from a
+        checkpoint saved without ``checkpoint_rollouts``)."""
         if state["count"] and state["world_size"] != self.world_size:
             raise ValueError(
-                f"The checkpoint holds {state['count']} in-flight rollout batches "
-                f"split over {state['world_size']} ranks; resume them on "
+                f"The checkpoint holds a scored rollout batch split over "
+                f"{state['world_size']} ranks; resume it on "
                 f"{state['world_size']} ranks, not {self.world_size}."
             )
-        if state["count"] > self.rollout_lookahead:
+        if state["count"] > 1:
             raise ValueError(
-                f"The checkpoint holds {state['count']} in-flight rollout batches, "
-                f"more than rollout_lookahead ({self.rollout_lookahead}) keeps."
+                f"The checkpoint holds {state['count']} rollout batches; a checkpoint "
+                "keeps at most the one its epoch trains on."
             )
         batches = torch.load(
             io.BytesIO(state[str(self.rank)]),
@@ -318,23 +324,36 @@ class RolloutTrainerBase[ItemT: RolloutIndexedItem](
             self._launch_rollouts(epoch)
 
     def _run_epoch(self) -> None:
-        """One outer epoch: top up the lookahead, then wait for the oldest
-        batch's rewards and train on it. The ``phase/*`` ranges mark the
+        """One outer epoch: top up the lookahead, wait for the oldest batch's
+        rewards, checkpoint, train on it. The ``phase/*`` ranges mark the
         phases in a profiler trace."""
         epoch = self._current_epoch
         with self.profile_scope(f"epoch{epoch}", epoch=epoch):
             logger.debug(f"Epoch {epoch}: starting rollout phase...")
-            if epoch + self.rollout_lookahead < self.train_epochs:
+            # The batch after those in flight: a resume restores the one to
+            # train on, so their count is not always the lookahead.
+            next_batch = epoch + len(self._pending_rollouts)
+            if (
+                next_batch <= epoch + self.rollout_lookahead
+                and next_batch < self.train_epochs
+            ):
                 with record_function("phase/rollout"):
-                    self._launch_rollouts(epoch + self.rollout_lookahead)
+                    self._launch_rollouts(next_batch)
             pending = self._pending_rollouts.popleft()
             with record_function("phase/reward_wait"):
                 rows = self._finish_rollouts(pending)
             self._check_rollouts(rows)
+            # The clean boundary: the weights are the previous epoch's, this
+            # batch is scored, and nothing waits on the batches in flight, which
+            # a resume samples again under these same weights.
+            self._training_batch = pending
+            if epoch > 0:  # epoch 0's weights are the seed checkpoint
+                self.save_maybe(self._current_step, progress=epoch)
             advantages = self._compute_advantages(rows, step=self._current_step)
 
             logger.debug(f"Epoch {epoch}: starting training phase...")
             self._train_on_rollouts(rows, advantages)
+            self._training_batch = None
             self.model.update_variants("epoch")
 
         self._current_epoch += 1
@@ -400,16 +419,14 @@ class RolloutTrainerBase[ItemT: RolloutIndexedItem](
                 progress.update(task, completed=self._current_epoch)
                 devutil.empty_cache()
 
-                self.save_maybe(
-                    self._current_step,
-                    progress=self._current_epoch,
-                    force_archival=self._current_epoch == self.train_epochs,
-                )
-
                 if (
                     self.validation_epochs > 0
                     and self._current_epoch % self.validation_epochs == 0
                 ):
                     self._validate()
 
+        # The final weights have no epoch to checkpoint them in.
+        self.save_maybe(
+            self._current_step, progress=self._current_epoch, force_archival=True
+        )
         self.save_dcp_checkpoint(self.get_checkpoint_dir(self._current_step) + "_final")

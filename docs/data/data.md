@@ -421,4 +421,4 @@ A source returns a new dict per call and stays picklable: DataLoader workers and
   | `shard_size % group_size == 0` | warned at pack time against `PackConfig.group_size`; a reader whose `group_size` does not divide `shard_size` ends every shard in a padded group |
 
 - **Padding semantics**: SFT and VAE forward a padding row with loss weight 0 (SFT averages a microbatch over its real rows); validation samples it and neither scores nor logs it; inference samples it and does not write it; RL never sees one (`RowCursor.take` skips it).
-- **Resume**: SFT and VAE checkpoint the `StatefulDataLoader` state and `current_step`; the plan is recomputed from `(seed, epoch)`. RL checkpoints the cursor `(pass, position)` from before the oldest in-flight batch took its prompts, so a resume takes the same prompts again.
+- **Resume**: SFT and VAE checkpoint the `StatefulDataLoader` state and `current_step`; the plan is recomputed from `(seed, epoch)`. RL checkpoints the cursor `(pass, position)` from before the oldest batch the resume samples again took its prompts, so a resume takes the same prompts again.

@@ -47,6 +47,7 @@ sequenceDiagram
         Note over R0,R1: all_reduce MAX, forwards when busy
     end
     Note over R0,R1: log_reduced_metrics, log_metrics (gather_object)
+    Note over R0,R1: save_maybe (from epoch 1): _agree_rolling all_reduce, dcp.save when due
     Note over R0,R1: _compute_advantages: all_gather x2, all_gather_object, log_metrics
     Note over R0,R1: iter_micro_updates: all_reduce MIN of item counts
     loop each MicroUpdate
@@ -57,7 +58,6 @@ sequenceDiagram
         end
     end
     Note over R0,R1: log_progress_timing, then update_variants(epoch), shard-local
-    Note over R0,R1: save_maybe: _agree_rolling all_reduce, dcp.save when due
     opt validation epoch
         Note over R0,R1: Pending.wait() rounds, log_image per row, log_metrics
     end

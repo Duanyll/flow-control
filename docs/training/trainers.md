@@ -246,6 +246,8 @@ def _run_epoch(self) -> None:  # RolloutTrainerBase
         self._launch_rollouts(epoch + self.rollout_lookahead)  # sampled under the current weights (n-step-off: rollouts.md)
     rows = self._finish_rollouts(self._pending_rollouts.popleft())  # rewards in, list[Row]
     self._check_rollouts(rows)
+    if epoch > 0:
+        self.save_maybe(self._current_step, progress=epoch)  # before training: the previous epoch's weights (rollouts.md#n-step-off)
     advantages = self._compute_advantages(rows, step=self._current_step)  # gathered over ranks; this rank's slice
     self._train_on_rollouts(rows, advantages)
     self.model.update_variants("epoch")  # EMAs with every: "epoch" (NFT / RAM "old")
@@ -338,8 +340,8 @@ A prompt's rollouts and a validation sample are the same whatever the world size
 ### Behaviour Worth Knowing
 
 - **Variants.** `optimizer_step` moves `every: "step"` EMAs after each optimizer step. The RL loop moves `every: "epoch"` EMAs after each epoch's training phase, and SFT never does. Gradient checkpointing recomputes under the variant active in the forward ([parallelize](../adapters/parallelize.md#checkpointing-and-variants)).
-- **Validation.** It runs once per `validation_variants` entry, with `validation_sampler` on the run-long Runner. SFT validates every `validation_steps` optimizer steps; RL validates every `validation_epochs` epochs, after the checkpoint. Both validate at start unless `validation_at_start: false`. `validation_scorer: null` means the RL trainer's `rollout.reward` (SFT: no scoring), and `false` disables scoring.
-- **Checkpoints.** RL `checkpoint_interval` counts epochs, SFT counts steps. A resumed RL run re-samples the batches that were in flight, because the cursor saved is the one from before the oldest pending batch, unless `checkpoint_rollouts` saved them ([outputs](outputs.md), [rollouts](rollouts.md)).
+- **Validation.** It runs once per `validation_variants` entry, with `validation_sampler` on the run-long Runner. SFT validates every `validation_steps` optimizer steps; RL validates every `validation_epochs` epochs, after the epoch trains and before the next epoch checkpoints those weights. Both validate at start unless `validation_at_start: false`. `validation_scorer: null` means the RL trainer's `rollout.reward` (SFT: no scoring), and `false` disables scoring.
+- **Checkpoints.** RL `checkpoint_interval` counts epochs, SFT counts steps. An RL checkpoint is written before its epoch trains; a resumed run re-samples the batches that were in flight, and the batch about to train unless `checkpoint_rollouts` saved it, because the cursor saved is the one from before the oldest of them ([outputs](outputs.md), [rollouts](rollouts.md#n-step-off)).
 - **Profiling.** `profile` traces the RL outer epoch `profile.epoch` (with `record_function` ranges `phase/rollout`, `phase/reward_wait`, `phase/train`) and the whole inference loop. SFT takes no trace.
 - **GRPO replay.** The ratio compares the log-prob recorded at rollout time with the replay under `train_predictor`, so `train_predictor` repeats the rollout transition's prediction.
 

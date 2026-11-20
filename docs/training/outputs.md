@@ -172,8 +172,8 @@ dcp.load({"app": trainer}, checkpoint_id=path, planner=DefaultLoadPlanner(allow_
 |---|---|---|---|---|
 | `transformer` | ✓ | ✓ | ✓ (load only) | `model_state_dict`: every trainable parameter, plus every module of `variant_modules()`: each variant's LoRA slots, full variant copies, the EMA step counters `variant_counts` |
 | `optimizer` | ✓ | ✓ | | `get_optimizer_state_dict` over the trainable parameters |
-| `cursor` | ✓ | | | `RowCursor` `{"pass", "position"}`; without `checkpoint_rollouts`, from before the oldest in-flight batch took its prompts ([rollouts](rollouts.md#n-step-off)) |
-| `rollouts` | ✓ | | | `{"world_size", "count", "<rank>": bytes}`: with `checkpoint_rollouts`, each rank's scored in-flight batches as one `torch.save` blob of `(epoch, policy_version, cursor_state_before, profile, rows)` per batch; `count` 0 otherwise |
+| `cursor` | ✓ | | | `RowCursor` `{"pass", "position"}`, from before the oldest batch a resume samples again took its prompts: the batches in flight at the save, and the batch about to train without `checkpoint_rollouts` ([rollouts](rollouts.md#n-step-off)) |
+| `rollouts` | ✓ | | | `{"world_size", "count", "<rank>": bytes}`: with `checkpoint_rollouts`, each rank's part of the scored batch about to train as one `torch.save` blob of `(epoch, policy_version, cursor_state_before, profile, rows)`; `count` 0 otherwise |
 | `dataloader` | | ✓ | | `StatefulDataLoader` state |
 | `scheduler` | ✓ | ✓ | | LR scheduler state |
 | `current_step` | ✓ | ✓ | | optimizer steps taken |
@@ -184,12 +184,12 @@ The contrib `VaeTrainer` defines its own keys.
 
 - Frozen weights outside the variant modules, the base transformer under LoRA, are not saved. Resume and inference with `checkpoint_dir` first load the base weights (`load_transformer_from_seed`, from `seed_checkpoint_dir` or pretrained), then the checkpoint over them.
 - Loading is partial: a key missing from the checkpoint keeps its loaded value; a missing `cursor` restarts the prompt plan with a warning; a missing `rng` is skipped.
-- RL batches sampled ahead (`rollout_lookahead`) are saved only with `checkpoint_rollouts`; otherwise a resume samples them again ([rollouts](rollouts.md#n-step-off)).
+- An RL checkpoint is written before its epoch trains (`_run_epoch`), so its `transformer` is the previous epoch's weights and `current_epoch` the epoch about to train. The batch about to train is saved with `checkpoint_rollouts`; the batches sampled ahead (`rollout_lookahead`) never are, and a resume samples what is missing again ([rollouts](rollouts.md#n-step-off)). `save_archival` leaves an existing `step_*` alone, so the resume's pass over the same boundary does not rewrite it.
 - Per-rank state needs a key per rank: DCP keeps one copy of each non-tensor entry, so an entry shared by every rank would restore one rank's value on all of them. A rank missing from the checkpoint keeps its own `rng` entry.
 
 ### Tiers
 
-`save_maybe` runs at every **clean boundary**: after each RL epoch (before validation) and after each SFT optimizer step. There is no save on preemption, so a hard kill loses at most the rolling interval plus one boundary.
+`save_maybe` runs at every **clean boundary**: in each RL epoch from the second on, once its batch is scored and before it trains, again after the last epoch, and after each SFT optimizer step. There is no save on preemption, so a hard kill loses at most the rolling interval plus one boundary.
 
 | Tier | Directory | Written | Kept |
 |---|---|---|---|

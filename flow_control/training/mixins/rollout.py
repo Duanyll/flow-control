@@ -46,7 +46,8 @@ class PendingRollouts:
     a checkpoint, which arrives scored."""
     cursor_state_before: dict[str, int]
     """``RowCursor`` state before this batch took its prompts; the checkpoint
-    saves the oldest in-flight batch's so a resume re-takes the same prompts."""
+    saves that of the oldest batch a resume samples again, so it re-takes the
+    same prompts."""
     profile: RewardProfile
     """The batch's remote reward requests."""
     rows: list[Row] | None = None

@@ -41,7 +41,7 @@ Scorers, judges and their placement are in [rewards](../rewards/rewards.md). Whi
 ```jsonc
 {
   "rollout_lookahead": 1, // N batches sampled ahead of training; 0 (default): sample, wait for rewards, train
-  // "checkpoint_rollouts": false, // true: a checkpoint keeps the batches sampled ahead (and waits for their rewards)
+  // "checkpoint_rollouts": false, // true: a checkpoint keeps the scored batch its epoch trains on, so a resume continues exactly; the batches sampled ahead are sampled again either way
   "rollout": {
     "type": "pointwise",
     "sampler": {...},
@@ -372,11 +372,17 @@ def _prime_rollouts(self) -> None:  # before the first epoch, fresh or resumed
 
 def _run_epoch(self) -> None:
     epoch = self._current_epoch
-    if epoch + self.rollout_lookahead < self.train_epochs:
-        self._launch_rollouts(epoch + self.rollout_lookahead)
-    rows = self._finish_rollouts(self._pending_rollouts.popleft())
+    next_batch = epoch + len(self._pending_rollouts)  # a resume restores the batch to train on, so not always epoch + N
+    if next_batch <= epoch + self.rollout_lookahead and next_batch < self.train_epochs:
+        self._launch_rollouts(next_batch)
+    pending = self._pending_rollouts.popleft()
+    rows = self._finish_rollouts(pending)
+    self._training_batch = pending  # what state_dict keeps under checkpoint_rollouts
+    if epoch > 0:
+        self.save_maybe(self._current_step, progress=epoch)  # the clean boundary: nothing waits on the batches in flight
     advantages = self._compute_advantages(rows, step=self._current_step)  # rollout.labels / weights, or the trainer's _reward_labels()
     self._train_on_rollouts(rows, advantages)  # the only place the weights change
+    self._training_batch = None
     self.model.update_variants("epoch")
 ```
 
@@ -397,7 +403,8 @@ sequenceDiagram
     L->>S: batch e + 1 requests
     S-->>L: batch e rewards, requested since epoch e - 1
     T->>T: _finish_rollouts(batch e): wait(), rollout/policy_lag = 1
-    T->>T: train on batch e, save_maybe, validation
+    T->>T: save_maybe: the weights after epoch e - 1, batch e scored (kept with checkpoint_rollouts), batch e + 1 dropped
+    T->>T: train on batch e, validation
     S-->>L: batch e + 1 rewards, arriving while T trains
     Note over T: _run_epoch(e + 1): _launch_rollouts(e + 2), then wait() for batch e + 1
 ```
@@ -408,7 +415,7 @@ sequenceDiagram
 - Endpoint objectives that sample with `old` (NFT, RAM, AWM with `off_policy`) draw the batch from the `old` of its launch epoch, while the loss reads the velocity of the current `old` ([variants](../adapters/variants.md)).
 - GRPO's ratio divides by the log-prob recorded during sampling, so it compares against the policy that actually sampled the batch, `N` epochs back; `clip_range` bounds the update as usual.
 
-Resume. By default in-flight batches are dropped: the checkpoint's `cursor` is the oldest in-flight batch's `cursor_state_before` and `current_epoch` is the next epoch to train, so `_prime_rollouts` re-samples those batches with the same prompts and seeds under the checkpoint's weights, and their lag is below `N` until the lookahead refills. With `checkpoint_rollouts: true`, `state_dict` waits (collectively) for the in-flight batches' rewards and saves them scored, one blob per rank, with the cursor as it stands; a resume restores them as scored `PendingRollouts` (`groups=None`) and samples only the epochs after them, so it trains on the same rollouts an uninterrupted run would. Such a checkpoint resumes only on the same world size and with `rollout_lookahead` at least the number of batches it holds ([outputs](outputs.md#checkpoints)).
+Resume. The checkpoint is written in `_run_epoch` once batch e is scored and before it trains: the weights after epoch e - 1, `current_epoch` = e. The batches in flight are dropped without waiting for them; they were launched under these same weights, so `_prime_rollouts` re-samples them with the same prompts and seeds and they come out as before. By default batch e is dropped too: the checkpoint's `cursor` is its `cursor_state_before`, and the resume samples it again under the checkpoint's weights, one epoch newer than the ones that sampled it. With `checkpoint_rollouts: true`, `state_dict` saves batch e scored, one blob per rank, and the cursor from before the oldest batch in flight; a resume restores it as a scored `PendingRollouts` (`groups=None`) and trains on the rollouts an uninterrupted run would. Such a checkpoint resumes only on the same world size ([outputs](outputs.md#checkpoints)).
 
 ### Validation and Inference
 
@@ -458,4 +465,4 @@ The report layout is in [formats](../data/formats.md#inference-report). A valida
 - The threading rules of [The Runner](#the-runner): no CUDA or collectives in programs, one thread per row at a time, `Pending` methods as collectives, a failed group failing every rank. The round protocol is shared with [distributed](distributed.md).
 - In RL, `score` returns exactly `k` rows per group, each with `reward_raw` / `reward` as `[C]` on `labels` ([distributed](distributed.md#invariants)).
 - `_start_rollouts` returns only after `sampled()`: weights change only in training, and a batch never mixes weight versions.
-- Without `checkpoint_rollouts`, the checkpoint saves the cursor from before the oldest in-flight batch and a resume re-samples those batches; with it, the batches are saved scored and the cursor as it stands.
+- A checkpoint is written between a batch's rewards and its training, and never waits on the batches in flight: they were launched under the weights it saves, so a resume re-samples them as they were. Its cursor rewinds to before the oldest batch the resume samples again; `checkpoint_rollouts` keeps the batch about to train, scored.
