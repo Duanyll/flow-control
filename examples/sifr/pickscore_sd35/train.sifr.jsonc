@@ -1,0 +1,129 @@
+{
+  "$schema": "../../../schema/sifr.schema.json",
+
+  // SIFR (Stable Signed Flow Reinforcement, arXiv:2611.09175) SD3.5-Medium PickScore.
+  // From the paper: LoRA 32 / alpha 64, AdamW at 3e-4, 48 prompts x 24 rollouts per
+  // epoch, 20-step Euler rollouts from the old EMA(0.5), the dual multiplier update.
+  // The rest are this example's choices: CFG 2.0, k = 24 power-law timesteps on the
+  // shift-3 grid (the trainer's default), S = 3 optimizer steps per epoch,
+  // group-normalised advantages, the controller constants below, AdamW betas
+  // (0.9, 0.99) without clipping, evaluation with EMA(0.9) weights at 40 steps.
+  //
+  // Cheaper open-loop variant (the controller's trajectory while the drift stays at
+  // least twice the budget); it skips the epoch-end probe:
+  //   --update price='{"type":"schedule","init":3e-3,"max":0.1,"double_rounds":50}'
+  // Reuses the shared ./data/pickscore_sd35 caches produced by ../../grpo/pickscore_sd35.
+  "checkpoint_root": "$auto",
+  "auto_resume": true,
+  "seed_checkpoint_dir": "/dev/shm/flow-control/seed_sd35_pickscore_sifr",
+  "experiment_name": "sd35_pickscore_sifr",
+
+  "train_micro_batch_size": 8,
+
+  "rollout_storage_device": "device",
+
+  "num_prompts_per_epoch": 48,
+  "num_rollouts_per_prompt": 24,
+  "num_inner_epochs": 1,
+  // 1152 rollouts x 24 points = 27648 items / 9216 -> S = 3 optimizer steps per epoch.
+  "train_batch_size": 9216,
+
+  "objective": { "type": "sifr" },
+  "price": {
+    "type": "dual",
+    "init": 3e-3,
+    "bounds": [1e-4, 1e-1],
+    "kappa": 1e-3,
+    "halflife": 10,
+    "double_rounds": 50,
+    "deadband": 0.075,
+    "hmax": 1.0,
+  },
+
+  "train_epochs": 300,
+  "checkpoint_interval": 20,
+  "validation_epochs": 20,
+  "validation_variants": ["ema"],
+  "max_checkpoints": 15,
+
+  "model": {
+    "type": "sd3",
+    "micro_batch_size": 8,
+    "variants": {
+      "default": { "type": "lora", "rank": 32, "alpha": 64, "init": "gaussian" },
+      // old <- 0.5 old + 0.5 policy after each epoch: samples the rollouts and
+      // centres the drift term. The evaluation EMA moves once per epoch too.
+      "old": { "type": "ema", "of": "default", "decay": 0.5, "every": "epoch" },
+      "ema": { "type": "ema", "of": "default", "decay": 0.9, "every": "epoch" },
+    },
+  },
+
+  "dataset": {
+    "type": "cache",
+    "path": "./data/pickscore_sd35/train",
+  },
+
+  "train_predictor": "model",
+
+  "rollout": {
+    "type": "pointwise",
+    // Group normalisation: (r - mean_group) / (std_group + 1e-4).
+    "use_global_std": false,
+    "sampler": {
+      "type": "grid",
+      "steps": 20,
+      "shift": 3.0,
+      "transition": {
+        "type": "euler",
+        "eta": 0.0,
+        "prediction": { "type": "cfg", "scale": 2.0 },
+      },
+    },
+    "reward": {
+      "type": "pickscore",
+    },
+  },
+
+  "optimizer_config": {
+    "class_name": "AdamW",
+    "lr": 3e-4,
+    "weight_decay": 1e-4,
+    "betas": [0.9, 0.99],
+  },
+
+  "scheduler_config": {
+    "class_name": "ConstantLR",
+    "factor": 1,
+  },
+
+  "validation_dataset": {
+    "type": "cache",
+    "path": "./data/pickscore_sd35/validation",
+  },
+
+  "validation_sampler": {
+    "type": "grid",
+    "steps": 40,
+    "shift": 3.0,
+    "transition": {
+      "type": "euler",
+      "prediction": { "type": "cfg", "scale": 2.0 },
+    },
+  },
+
+  "processor": {
+    "task": "t2i",
+    "preset": "sd35_medium",
+    "default_resolution": [512, 512],
+  },
+
+  "launch": {
+    "type": "sifr",
+    "devices": 8,
+    "generate_dcp_seed": true,
+    // "preprocess_config": [
+    //   "examples/grpo/pickscore_sd35/preprocess.jsonc",
+    //   "examples/grpo/pickscore_sd35/validation.preprocess.jsonc",
+    // ],
+  },
+}

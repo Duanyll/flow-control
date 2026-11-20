@@ -167,7 +167,7 @@ Defaults: $\epsilon_{\text{clip}}$ = `clip_range` = $10^{-4}$, $A_{\max}$ = 5, $
 
 ## Endpoint trainers
 
-`EndpointTrainer` (`endpoint.py`). The presets `nft`, `awm` and `ram` differ only in their defaults ([trainers](../training/trainers.md#another-objective-on-an-endpoint-trainer)).
+`EndpointTrainer` (`endpoint.py`). The presets `nft`, `awm` and `ram` differ only in their defaults ([trainers](../training/trainers.md#another-objective-on-an-endpoint-trainer)); `sifr` adds the price controller of [`sifr`](#sifr).
 
 ### Train points
 
@@ -196,6 +196,7 @@ The count depends only on $n$, so ranks whose rollouts have equal step counts su
 | `nft` | `old` | `old`; `ref` when `kl_beta` > 0 |
 | `awm` | `default`; `old` with `off_policy` | `ref` when `beta` > 0; `old` when `ema_beta` > 0 or `off_policy` |
 | `ram` | `old` | `old`, `ref` |
+| `sifr` | `old` | `old`; `base` when `base_price` > 0 |
 | `weighted_fm` | `default` | none |
 
 Under n-step-off a batch is sampled by the `old` of its launch epoch while the loss reads the current one ([n-step-off](../training/rollouts.md#n-step-off-1)).
@@ -263,6 +264,42 @@ $$
 $$
 
 There is no KL term: the target is anchored at $\hat{v}_{\text{ref}}$, and a larger $a$ regularizes less. Over θ_old's own samples the expected $v$ at $x_\sigma$ is θ_old's velocity, so $v - \hat{v}_{\text{old}}$ averages to about zero and only its correlation with the advantage moves the target off $\hat{v}_{\text{ref}}$. The `ram` preset turns gradient clipping off (`clip_grad_norm: 0.0`), as the reference does. Logged: `target_norm` (the target's MSE norm), `base_deviate` $= \frac{1}{ND}\lVert \hat{v}_\theta - \hat{v}_{\text{ref}} \rVert^2$.
+
+### `sifr`
+
+`SifrObjective` (`sifr.py`), SIFR (Stable Signed Flow Reinforcement, arXiv:2611.09175), with the unclipped $A_b$, $\lambda_e$ the price of the epoch and $\lambda_{\text{base}}$ = `base_price`:
+
+$$
+\ell_j = A_b\,\frac{1}{ND}\lVert \hat{v}_\theta - v \rVert^2 + \lambda_e\,\frac{1}{ND}\lVert \hat{v}_\theta - \hat{v}_{\text{old}} \rVert^2 + \lambda_{\text{base}}\,\frac{1}{ND}\lVert \hat{v}_\theta - \hat{v}_{\text{base}} \rVert^2
+$$
+
+A positive advantage fits the rollout's $v$, a negative one unfits it, and the drift term keeps $\hat{v}_\theta$ near the policy that sampled the batch. Its gradient is that of $\lambda_e \frac{1}{ND}\lVert \hat{v}_\theta - \mathrm{sg}[\hat{v}_{\text{old}} + (A_b/\lambda_e)(v - \hat{v}_\theta)] \rVert^2$. The third term is the paper's optional constraint to a frozen reference, here at a fixed price instead of a multiplier of its own: $\hat{v}_{\text{old}}$ follows the policy epoch by epoch, so it cannot pull back a group that slid to one output (identical members get zero advantage), and $\hat{v}_{\text{base}}$ does not move. Logged per point: `reward_term`, `drift` and `calib` $= \frac{1}{ND}\lVert v - \hat{v}_{\text{old}} \rVert^2$, with `drift_base` and `calib_base` when $\lambda_{\text{base}} > 0$.
+
+`SifrTrainer.price` sets $\lambda_e$ before epoch e trains. With $\lambda_0$ = `init` and $n_2$ = `double_rounds`:
+
+**`dual`** (`DualPrice`, default), the paper's multiplier update. After epoch e's optimizer steps and before `update_variants` moves θ_old, `SifrTrainer._probe` draws fresh training points ([train points](#train-points)) for a random `probe_fraction` of the rollouts and averages over them, summed over all ranks:
+
+$$
+\mathrm{drift}_e = \mathrm{mean}_j\,\frac{1}{ND}\lVert \hat{v}_\theta - \hat{v}_{\text{old}} \rVert^2, \qquad \mathrm{calib}_e = \mathrm{mean}_j\,\frac{1}{ND}\lVert v - \hat{v}_{\text{old}} \rVert^2
+$$
+
+The budget is fixed at the first probe, $\mathrm{budget} = \kappa\,\mathrm{calib}_0$ (κ = `kappa`): θ_old is still the base model, so this is κ times its flow-matching loss on its own rollouts. With $d = 2^{-1/\text{halflife}}$, $h_{\max}$ = `hmax`, $h_{\text{dead}}$ = `deadband` and $[\lambda_{\text{lo}}, \lambda_{\text{hi}}]$ = `bounds`:
+
+$$
+\overline{\mathrm{drift}}_e = d\,\overline{\mathrm{drift}}_{e-1} + (1 - d)\,\mathrm{drift}_e \ \ (\overline{\mathrm{drift}}_0 = \mathrm{drift}_0), \qquad h_e = \mathrm{clamp}\left(\frac{\overline{\mathrm{drift}}_e}{\mathrm{budget}} - 1,\ -h_{\max},\ h_{\max}\right), \ \ h_e \leftarrow 0 \text{ if } |h_e| < h_{\text{dead}}
+$$
+
+$$
+\log\lambda_{e+1} = \mathrm{clamp}\left(\log\lambda_e + \frac{\ln 2}{n_2}\,h_e,\ \log\lambda_{\text{lo}},\ \log\lambda_{\text{hi}}\right)
+$$
+
+The paper's step size τ is $\ln 2 / n_2$, so a saturated $h_e$ doubles or halves λ every $n_2$ epochs; the dead band is not in the paper. Defaults: $\lambda_0 = 3 \cdot 10^{-3}$, bounds $[10^{-4}, 10^{-1}]$, κ = $10^{-3}$, halflife 10, $n_2$ = 50, $h_{\text{dead}}$ = 0.075, $h_{\max}$ = 1. Logged: `train/price`, `train/next_price`, `probe/drift`, `probe/calib`, `probe/drift_ema`, `probe/budget`, `probe/drift_over_budget`.
+
+**`schedule`** (`ScheduledPrice`), not in the paper: open loop, no probe, with $\lambda_{\max}$ = `max`. It is the trajectory of `dual` while $\overline{\mathrm{drift}}_e \ge (1 + h_{\max})\,\mathrm{budget}$:
+
+$$
+\lambda_e = \min\left(\lambda_{\max},\ \lambda_0\,2^{e / n_2}\right)
+$$
 
 ### `weighted_fm`
 

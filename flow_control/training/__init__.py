@@ -21,5 +21,14 @@ def import_builtin_trainers() -> None:
     """
     import importlib
 
-    for name in ("sft", "grpo", "nft", "awm", "ram", "weighted_fm", "inference"):
+    for name in (
+        "sft",
+        "grpo",
+        "nft",
+        "awm",
+        "ram",
+        "sifr",
+        "weighted_fm",
+        "inference",
+    ):
         importlib.import_module(f"flow_control.training.{name}")

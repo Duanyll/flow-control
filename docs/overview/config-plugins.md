@@ -167,6 +167,7 @@ The smallest standalone plugin is `examples/plugins/toy.py`.
 | `train_timesteps_registry` | `training/train_timesteps.py` | `train_timesteps` | [trainers](../training/trainers.md) |
 | `timestep_weighting_registry` | `training/weighting.py` | `timestep_weighting`, `train_timesteps.weighting` | [trainers](../training/trainers.md) |
 | `loss_weighting_registry` | `training/weighting.py` | `loss_weighting` | [trainers](../training/trainers.md) |
+| `price_registry` | `training/sifr.py` | `price` (`launch.type: sifr`) | [trainers](../training/trainers.md#sifr-price) |
 | `rollout_registry` | `training/rollouts/base.py` | `rollout` | [rollouts](../training/rollouts.md) |
 | `scorer_registry` | `rewards/base.py` | every scorer entry (`rollout.reward`, `reward`, `validation_scorer`) | [rewards](../rewards/rewards.md) |
 | `judge_registry` | `rewards/base.py` | `rollout.judge` | [rewards](../rewards/rewards.md) |

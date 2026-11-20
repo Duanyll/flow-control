@@ -97,9 +97,33 @@ A trainer is the config model that `launch.type` selects from `trainer_registry`
 }
 ```
 
+### SIFR
+
+```jsonc
+{
+  "launch": {"type": "sifr"},
+  "objective": {"type": "sifr"},   // A·‖v − target‖² + λ·‖v − v_old‖²; "base_price" > 0 adds a pull to "base"
+  "price": {"type": "dual"},       // λ per epoch from a drift probe; "schedule": open loop, no probe
+  // "price": {"type": "dual", "init": 3e-3, "bounds": [1e-4, 1e-1], "kappa": 1e-3, "halflife": 10, "double_rounds": 50},
+  // "probe_fraction": 1.0,        // share of the epoch's rollouts the dual probe re-noises
+  // "train_timesteps": {"type": "continuous", "count": 24, "weighting": {"type": "power_law", "alpha": 1.0, "shift": 3.0}},
+  "train_batch_size": 9216,        // 48 × 24 rollouts × 24 points / 3 optimizer steps per epoch
+  "rollout": {"type": "pointwise", "use_global_std": false, "sampler": {...}, "reward": {"type": "pickscore"}},
+  "model": {
+    "type": "sd3",
+    "variants": {
+      "default": {"type": "lora", "rank": 32},
+      "old": {"type": "ema", "of": "default", "decay": 0.5, "every": "epoch"}, // required: samples the rollouts, prices the drift
+      "ema": {"type": "ema", "of": "default", "decay": 0.9, "every": "epoch"}  // an EMA in validation_variants must move per epoch too
+    }
+  },
+  "validation_variants": ["ema"]
+}
+```
+
 ### Another Objective on an Endpoint Trainer
 
-`nft`, `awm` and `ram` are presets of one `EndpointTrainer`. They differ only in defaults, so any of them takes any registered objective.
+`nft`, `awm` and `ram` are presets of one `EndpointTrainer`. They differ only in defaults, so any of them takes any registered objective. `sifr` is a subclass rather than a preset: its price controller sets the `sifr` objective's λ every epoch, so it takes only that objective, and it defaults to `continuous` `count` 24 `power_law` α = 1 shift 3 and `clip_grad_norm: 0.0`.
 
 | `launch.type` | `objective` default | `train_timesteps` default | Other defaults |
 |---|---|---|---|
@@ -147,7 +171,7 @@ flowchart LR
     RTB[RolloutTrainerBase] --> TP & RO & VA & MB & CK
     GRPO[GrpoTrainer] --> RTB
     EP[EndpointTrainer] --> RTB
-    NFT[NftTrainer] & AWM[AwmTrainer] & RAM[RamTrainer] --> EP
+    NFT[NftTrainer] & AWM[AwmTrainer] & RAM[RamTrainer] & SIFR[SifrTrainer] --> EP
     INF[Inference] --> RN & DC
     VAE["VaeTrainer (contrib rgba_vae_training)"] --> LG & EL & CK
 ```
@@ -311,6 +335,22 @@ class AnchoredFmObjective(BaseObjective):
         return LossOutput(loss, {"loss": loss.detach(), "anchor": anchor.detach()})
 ```
 
+### SIFR Price
+
+```python
+class BasePrice(BaseModel, ABC):  # price_registry: schedule, dual; SifrTrainer.price
+    def needs_probe(self) -> bool: ...              # True: update() is fed the epoch-end probe
+    def price(self, epoch: int) -> float: ...       # λ of the epoch, set on the objective before it trains
+    def update(self, drift: float, calib: float) -> None: ...  # after training, before update_variants("epoch")
+    def state_dict(self) -> dict[str, Any]: ...     # under the checkpoint's "price" key
+
+# SifrTrainer._train_on_rollouts
+self.objective.set_price(self.price.price(self._current_epoch))
+super()._train_on_rollouts(rows, advantages)
+if self.price.needs_probe():
+    self.price.update(*self._probe(rows))  # fresh training points, all-reduced: every rank gets the same λ
+```
+
 ### Advantages, Train Timesteps, Weightings
 
 Advantages belong to the rollout program ([rollouts](rollouts.md#rollout-programs)): `_compute_advantages` gathers the batch and calls `rollout.advantages(rewards, prompt_ids, weights, fields)`, which may return `Advantages(values, loss_weights)`: the trainer writes each row's weight to `row[LOSS_WEIGHT]` (logged as `rollout/trained_fraction`) and `_loss_batched` scales the row's loss by it, so a program can exclude a row (weight 0) instead of giving it advantage 0; `pointwise` / `round_robin` pick `per_prompt`, `global` or `gdpo` with `rollout.advantage` ([objectives](../math/objectives.md#advantage-estimators)).
@@ -351,6 +391,7 @@ A prompt's rollouts and a validation sample are the same whatever the world size
 **Extension points**
 
 - A new loss on rollout endpoints is an objective (`objective_registry`), used through any endpoint preset. It needs no trainer.
+- A new law for SIFR's λ is a `price_registry` member (`BasePrice`); it carries its state through `state_dict`.
 - A new advantage rule is a rollout program's `advantages()` override, re-noising schedules go in `train_timesteps_registry`, and SFT timestep and loss weightings in `timestep_weighting_registry` / `loss_weighting_registry`.
 - A new RL method that is neither replay nor endpoint subclasses `RolloutTrainerBase[ItemT]`. It implements `_build_train_plan` and `_loss_batched` and overrides the hooks above. A trainer of a different shape composes mixins, registers in `trainer_registry`, and implements `run` under `@distributed_main` and `state_dict` / `load_state_dict`.
 - `flow_control/` holds published algorithms only. Unpublished objectives and trainers live in `flow_control/contrib/<name>/` or `local/<project>/` and are activated through `imports` ([repo layout](../overview/repo-layout.md)).

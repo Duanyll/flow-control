@@ -96,9 +96,12 @@ The symbols of every formula in `math/` and the code names they stand for. [samp
 | ε_clip | ratio clip range | `clip_range` |
 | β_KL | KL coefficient | `kl_beta` |
 | sg[·] | stop-gradient: the value, with no gradient flowing back through it | `.detach()`, `torch.no_grad()` |
-| v̂_θ, v̂_old, v̂_ref | v̂ of `train_predictor` at a training point under θ, θ_old, θ_ref | `current`; `aux["old"]`, `aux["ref"]` |
+| v̂_θ, v̂_old, v̂_ref, v̂_base | v̂ of `train_predictor` at a training point under θ, θ_old, θ_ref, θ_base | `current`; `aux["old"]`, `aux["ref"]`, `aux["base"]` |
 | ℓ_j | loss of train item j: an SFT row, a GRPO recorded step, or an endpoint re-noised point | `per_sample_losses`, `grpo_loss`, `LossOutput.loss` |
 | G, W | items per optimizer update over all ranks, and the number of ranks | `train_batch_size`, `world_size` |
+| e | RL epoch index, from 0 | `_current_epoch`, `PendingRollouts.epoch` |
+| λ_e | SIFR's price of the drift to θ_old in epoch e, a Lagrange multiplier (not the half log-SNR λ(σ)) | `price.price(e)`, `train/price` |
+| λ_base | SIFR's fixed price of the drift to θ_base | `objective.base_price` |
 | R_b | combined reward Σ_c ω_c r_b,c | `combined` |
 | b′ ∼ b | b′ runs over the K rollouts of b's prompt (same `row[KEY]`), b included | `prompt_ids` |
 | ε_A | floor added to the std of an advantage estimator | `eps` |
