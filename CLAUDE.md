@@ -8,6 +8,7 @@ Use `uv` for package management. Rules to follow:
 
 1. Use `uv add`, `uv remove` commands to manage dependencies, never edit `pyproject.toml` directly.
 2. To run python scripts, use `uv run <script>` or `uv run -m <module>`, never directly call `python <script>` or `python -m <module>`.
+3. Before adding a dependency, read `docs/overview/dependencies.md`: one environment, version floors only, and how to judge a deep-learning package.
 
 ## Type hints and linting
 

@@ -10,6 +10,7 @@
 | [repo-layout](overview/repo-layout.md) | Tracked vs gitignored trees; core vs `contrib/` vs `local/` |
 | [config-plugins](overview/config-plugins.md) | Config loading, `imports`, `Registry` / `RegistryUnion`, every registry |
 | [row](overview/row.md) | The row dict every stage shares: rules, reserved and runtime keys, shapes, precision |
+| [dependencies](overview/dependencies.md) | One uv-locked environment, floors only, choosing and vendoring dependencies, optional groups |
 | **Adapters** | |
 | [adapter](adapters/adapter.md) | `_predict_velocity`, framework conventions, load order, node-local weight copies, meta init from the seed checkpoint |
 | [precision](adapters/precision.md) | Storage / compute / trainable dtypes, layerwise upcasting, fp32 EMA |
