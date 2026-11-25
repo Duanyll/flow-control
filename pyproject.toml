@@ -24,9 +24,9 @@ dependencies = [
     "sentencepiece>=0.2.3",
     "starlette>=1.10.0",
     "timm>=1.0.31",
-    "torch>=2.15.0", # per-block compile (docs/adapters/parallelize.md) is validated on 2.15; cu132 index, runs on the 590 / 615 drivers
+    "torch>=2.15.0",
     "torchdata>=0.11.0",
-    "torchvision>=0.29.2", # paired with torch
+    "torchvision>=0.29.2",
     "trackio>=0.45.0",
     "transformers>=5.22.1",
     "uvicorn>=0.54.0",
@@ -50,7 +50,7 @@ dev = [
 iqa = [
     "pyiqa>=0.1.16",
 ]
-# OCR reward backend (flow_control/rewards/ocr.py). A dependency-group rather
+# OCR reward backend (flow_control/rewards/scorers/ocr.py). A dependency-group rather
 # than an extra so `default-groups` can keep it installed across `uv sync`.
 ocr = [
     "onnxruntime-gpu>=1.31.1 ; sys_platform == 'linux' or sys_platform == 'win32'",

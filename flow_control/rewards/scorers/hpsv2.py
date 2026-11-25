@@ -33,7 +33,7 @@ from flow_control.samplers.node import Row
 from flow_control.utils.logging import get_logger
 from flow_control.utils.types import TorchDType
 
-from .base import BaseScorer, LocalReward, scorer_registry
+from ..base import BaseScorer, LocalReward, scorer_registry
 
 logger = get_logger(__name__)
 

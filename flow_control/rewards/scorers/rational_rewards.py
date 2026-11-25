@@ -36,7 +36,7 @@ from flow_control.processors.components.llm import (
 from flow_control.samplers.node import Row
 from flow_control.utils.logging import get_logger
 
-from .base import BaseScorer, RemoteReward, scorer_registry
+from ..base import BaseScorer, RemoteReward, scorer_registry
 
 logger = get_logger(__name__)
 

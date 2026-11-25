@@ -111,5 +111,5 @@ Samplers and rewards that need one condition image take a selector string (`Cond
 | any other `name`, `name[i]` | `row[name]` | `row[name]` |
 
 - A list field without an index selects entry 0; an index on a non-list field raises. A selector only fetches; it never resizes or re-encodes.
-- Consumers: `init_latent.from`, `differential_diffusion.from` (default `inpaint`), `clip_image_similarity.reference` and contrib `pyiqa.reference` (default `reference`).
+- Consumers: `init_latent.from`, `differential_diffusion.from` (default `inpaint`), `clip_image_similarity.reference` and `pyiqa.reference` (default `reference`).
 - `clean` is not a fixed observation: decode overwrites its pixel side and `Runner._decode` its latent side. A task that needs its own observation writes it under a new key and names that key.

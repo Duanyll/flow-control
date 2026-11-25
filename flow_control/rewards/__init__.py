@@ -1,4 +1,3 @@
-from .aesthetic import AestheticScorer
 from .base import (
     BaseJudge,
     BaseScorer,
@@ -11,11 +10,6 @@ from .base import (
     judge_registry,
     scorer_registry,
 )
-from .clip_image_similarity import ClipImageSimilarityScorer
-from .clip_score import ClipScoreScorer
-from .geneval import GenevalScorer
-from .hpsv2 import HPSv2Scorer
-from .image_reward import ImageRewardScorer
 from .normalize import (
     AffineNormalize,
     ClampNormalize,
@@ -25,12 +19,22 @@ from .normalize import (
     normalize_registry,
     parse_normalize,
 )
-from .ocr import OcrScorer
-from .pickscore import PickScoreScorer
 from .profile import RewardProfile, reduce_reward_profiles
-from .rational_rewards import RationalRewardsEditScorer, RationalRewardsT2IScorer
 from .remote import RemoteScorer
-from .unified_reward import UnifiedRewardJudge, UnifiedRewardScorer
+from .scorers.aesthetic import AestheticScorer
+from .scorers.clip_image_similarity import ClipImageSimilarityScorer
+from .scorers.clip_score import ClipScoreScorer
+from .scorers.geneval import GenevalScorer
+from .scorers.hpsv2 import HPSv2Scorer
+from .scorers.image_reward import ImageRewardScorer
+from .scorers.iqa import PyIQAMetricSpec, PyIQAScorer
+from .scorers.ocr import OcrScorer
+from .scorers.pickscore import PickScoreScorer
+from .scorers.rational_rewards import (
+    RationalRewardsEditScorer,
+    RationalRewardsT2IScorer,
+)
+from .scorers.unified_reward import UnifiedRewardJudge, UnifiedRewardScorer
 
 __all__ = [
     "AestheticScorer",
@@ -49,6 +53,8 @@ __all__ = [
     "Normalize",
     "OcrScorer",
     "PickScoreScorer",
+    "PyIQAMetricSpec",
+    "PyIQAScorer",
     "RationalRewardsEditScorer",
     "RationalRewardsT2IScorer",
     "RemoteReward",

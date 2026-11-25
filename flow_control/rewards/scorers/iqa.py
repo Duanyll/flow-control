@@ -1,3 +1,13 @@
+"""pyiqa-backed image quality assessment rewards.
+
+Wraps `pyiqa <https://github.com/chaofengc/IQA-PyTorch>`_ metrics (PSNR, SSIM,
+LPIPS, DISTS, NIQE, MUSIQ, ...) as a single multi-component scorer, so IQA
+batteries can be used anywhere a scorer is accepted (inference eval, scorer
+lists, the reward server).
+
+Requires the ``iqa`` dependency group (``pyiqa``).
+"""
+
 import importlib
 import importlib.util
 from typing import Any, Literal
@@ -6,9 +16,10 @@ import torch
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 from torch import Tensor
 
-from flow_control.rewards.base import BaseScorer, LocalReward, scorer_registry
 from flow_control.samplers.node import Row
 from flow_control.utils.condition_image import ConditionImage, ConditionImageSpec
+
+from ..base import BaseScorer, LocalReward, scorer_registry
 
 
 def _import_pyiqa(module: str = "pyiqa") -> Any:

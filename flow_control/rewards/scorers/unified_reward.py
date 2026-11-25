@@ -9,14 +9,14 @@ from flow_control.processors.components.llm import LLMClient
 from flow_control.samplers.node import Row
 from flow_control.utils.logging import get_logger
 
-from .base import (
+from ..base import (
     BaseJudge,
     BaseScorer,
     RemoteReward,
     judge_registry,
     scorer_registry,
 )
-from .normalize import AffineNormalize, Normalize
+from ..normalize import AffineNormalize, Normalize
 
 logger = get_logger(__name__)
 
@@ -235,7 +235,7 @@ if __name__ == "__main__":
     from flow_control.processors.components.llm import ImageContent, TextContent
     from flow_control.training.rollouts.pairwise import preferences
 
-    from .base import Reward
+    from ..base import Reward
 
     if TYPE_CHECKING:
         from flow_control.training.rollouts.runner import RewardContext

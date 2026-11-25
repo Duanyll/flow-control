@@ -25,7 +25,7 @@ To tinker, copy an `examples/` config into `local/<project>/` and edit it there.
 | Work | Location | Activated by |
 |---|---|---|
 | Published algorithms and generic tools (adapters for released models, samplers, rewards anyone can use) | `flow_control/` core | always imported |
-| Unpublished work that needs version control | `flow_control/contrib/<name>/` (e.g. `efficient_layered`, `iqa`, `momentum_guidance`, `rgba_vae_training`) | `"imports": ["flow_control.contrib.<name>"]` |
+| Unpublished work that needs version control | `flow_control/contrib/<name>/` (e.g. `efficient_layered`, `momentum_guidance`, `rgba_vae_training`) | `"imports": ["flow_control.contrib.<name>"]` |
 | Unpublished work without version control | `local/<project>/` | `"imports": ["local.<project>.<module>"]` |
 
 Contrib and local code reaches the core only through registries; the mechanics are in [config-plugins](config-plugins.md). An experiment that fits an extension point adds files there and leaves the core untouched. Core modules never import `flow_control.contrib`.

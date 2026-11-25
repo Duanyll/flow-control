@@ -8,8 +8,8 @@ from torch import Tensor
 from flow_control.samplers.node import Row
 from flow_control.utils.weight_cache import pretrained_dir
 
-from .base import BaseScorer, LocalReward, scorer_registry
-from .normalize import AffineNormalize, Normalize
+from ..base import BaseScorer, LocalReward, scorer_registry
+from ..normalize import AffineNormalize, Normalize
 
 
 @scorer_registry.register("clip_score")

@@ -4,7 +4,7 @@
       "name": "Python Debugger: pickscore",
       "type": "debugpy",
       "request": "launch",
-      "module": "flow_control.rewards.pickscore"
+      "module": "flow_control.rewards.scorers.pickscore"
     },
     {
       "name": "Python Debugger: Longcat Inference",

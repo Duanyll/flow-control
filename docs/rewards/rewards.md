@@ -7,7 +7,7 @@ A reward scores decoded rows. Core knows two things about a reward:
 
 | Slot ↓ / Placement → | `LocalReward` | `RemoteReward` |
 |---|---|---|
-| `Scorer` | `pickscore`, `hpsv2`, `clip_score`, `clip_image_similarity`, `aesthetic`, `image_reward`, `ocr`, `geneval`; contrib `pyiqa` | `rational_rewards_t2i`, `rational_rewards_edit`, `unified_reward`, `remote` |
+| `Scorer` | `pickscore`, `hpsv2`, `clip_score`, `clip_image_similarity`, `aesthetic`, `image_reward`, `ocr`, `geneval`, `pyiqa` | `rational_rewards_t2i`, `rational_rewards_edit`, `unified_reward`, `remote` |
 | `Judge` | none in tree (a preference network would go here) | `unified_reward` |
 
 Three fields take a scorer list: `rollout.reward` (every policy rollout), the trainer's `validation_scorer` (`null`: `rollout.reward`; `false`: no scoring) and the inference `reward`. `rollout.judge` of `round_robin` takes a judge. A program whose training signal is a judge validates with any scorer. The examples of these fields are in [rollouts](../training/rollouts.md).
@@ -76,17 +76,14 @@ The server owns its scorers' configs, and the client names the server and the sc
 }
 ```
 
-### Contrib IQA Battery
+### IQA Battery
 
 ```jsonc
-{
-  "imports": ["flow_control.contrib.iqa"], // needs the `iqa` dependency group
-  "reward": {
-    "type": "pyiqa",
-    "metrics": [{"name": "psnr"}, {"name": "lpips"}, {"name": "musiq"}], // one component each: pyiqa/psnr, ...
-    "reference": "reference[0]" // full-reference metrics compare against this condition image
-    // "flip_lower_better": true // lower-is-better metrics (lpips) get negative weights
-  }
+"reward": { // needs the `iqa` dependency group
+  "type": "pyiqa",
+  "metrics": [{"name": "psnr"}, {"name": "lpips"}, {"name": "musiq"}], // one component each: pyiqa/psnr, ...
+  "reference": "reference[0]" // full-reference metrics compare against this condition image
+  // "flip_lower_better": true // lower-is-better metrics (lpips) get negative weights
 }
 ```
 
@@ -304,8 +301,8 @@ class LLMClient(BaseModel):
 
 ### Extension Points
 
-- **Scorer**: `@scorer_registry.register(tag)` on `BaseScorer` plus one placement, with a `Literal` `type`. It implements `fields`, `labels` / `weights` when it has several components, and `run_batch` (local) or `run_one` (remote). A class may default `normalize`. It lives in `flow_control/rewards/`, or in contrib loaded through `imports` (`contrib/iqa`).
-- **Judge**: `@judge_registry.register(tag)` on `BaseJudge` plus one placement. Only rollout programs consume judges.
+- **Scorer**: `@scorer_registry.register(tag)` on `BaseScorer` plus one placement, with a `Literal` `type`. It implements `fields`, `labels` / `weights` when it has several components, and `run_batch` (local) or `run_one` (remote). A class may default `normalize`. It lives in `flow_control/rewards/scorers/`, one module per reward model, or in contrib loaded through `imports`.
+- **Judge**: `@judge_registry.register(tag)` on `BaseJudge` plus one placement. Only rollout programs consume judges. A judge shares its reward model's module (`scorers/unified_reward.py`).
 - **Normalize**: a `normalize_registry` member with an element-wise `apply`.
 - **Combinations**: gates, anchors, a judge against a fixed reference, rewards that depend on each other. Each of these is a rollout program in contrib that awaits its rewards through `ctx.run` ([rollouts](../training/rollouts.md)). A scorer that wraps a judge and a fixed field of the row is an ordinary contrib scorer.
 

@@ -34,7 +34,7 @@ from flow_control.utils.hf_model import HfModelLoader
 from flow_control.utils.logging import get_logger
 from flow_control.utils.tensor import tensor_to_pil
 
-from .base import BaseScorer, LocalReward, scorer_registry
+from ..base import BaseScorer, LocalReward, scorer_registry
 
 logger = get_logger(__name__)
 

@@ -9,7 +9,7 @@ from flow_control.samplers.node import Row
 from flow_control.utils.condition_image import ConditionImage, ConditionImageSpec
 from flow_control.utils.weight_cache import pretrained_dir
 
-from .base import BaseScorer, LocalReward, scorer_registry
+from ..base import BaseScorer, LocalReward, scorer_registry
 
 
 @scorer_registry.register("clip_image_similarity")
