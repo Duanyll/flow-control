@@ -149,4 +149,3 @@ unused-ignore-comment = "error"
 # HuggingFace officially uses private imports a lot, so we don't flag them.
 possibly-missing-submodule = "ignore"
 possibly-unresolved-reference = "error"
-redundant-cast = "ignore"

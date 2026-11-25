@@ -2,7 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 from unittest.mock import patch
 
 import torch
@@ -295,7 +295,7 @@ class DiffusersLoraTest(unittest.TestCase):
         value = torch.arange(4, dtype=torch.float32).reshape(1, 4)
         scale = 0.25
         active = model(value).detach()
-        projection = cast(Any, model.proj)
+        projection = model.proj
         base = projection.base_layer(value).detach()
         expected = base + scale * (active - base)
 
@@ -336,8 +336,8 @@ class DiffusersLoraTest(unittest.TestCase):
 
             target = TinyTransformer()
             target.requires_grad_(False)
-            source_projection = cast(Any, source.proj)
-            target_projection = cast(Any, target.proj)
+            source_projection = source.proj
+            target_projection = target.proj
             target_projection.weight.copy_(source_projection.base_layer.weight)
             _load_external_lora(
                 target,
@@ -379,7 +379,7 @@ class DiffusersLoraTest(unittest.TestCase):
 
     def test_scalar_tensor_metadata_is_saved_as_a_number(self) -> None:
         source = make_lora_model(seed=23)
-        peft_config = cast(Any, source.peft_config["default"])
+        peft_config = source.peft_config["default"]
         peft_config.lora_alpha = torch.tensor(4.0)
         with tempfile.TemporaryDirectory() as temp_dir:
             output = Path(temp_dir) / "lora"
@@ -425,7 +425,7 @@ class DiffusersLoraTest(unittest.TestCase):
 
     def test_flux_loader_preserves_scalar_tensor_alpha(self) -> None:
         source = make_lora_model(seed=28, model_type=TinyFluxTransformer)
-        peft_config = cast(Any, source.peft_config["default"])
+        peft_config = source.peft_config["default"]
         peft_config.lora_alpha = torch.tensor(4.0)
         with tempfile.TemporaryDirectory() as temp_dir:
             output = Path(temp_dir) / "flux-lora"
