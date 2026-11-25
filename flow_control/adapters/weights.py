@@ -1,7 +1,7 @@
 """How variants live on the transformer: LoRA slots, module clones, full copies, EMA counters."""
 
 import copy
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, ClassVar, Literal, cast
@@ -276,7 +276,7 @@ class VariantsMixin(BaseModel):
         )
 
     @contextmanager
-    def use_variant(self, name: str | None) -> Iterator[None]:
+    def use_variant(self, name: str | None) -> Generator[None]:
         """Run forwards with variant `name`; None keeps the current one."""
         if name is None:
             yield

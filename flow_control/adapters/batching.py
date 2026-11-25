@@ -2,7 +2,7 @@
 
 import math
 from abc import abstractmethod
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any, ClassVar, cast
 
@@ -157,7 +157,7 @@ class MicrobatchMixin(BaseModel):
     # ------------------------------ preparation -------------------------------- #
 
     @contextmanager
-    def _prepared_batches(self, batches: list[Any]) -> Iterator[list[Any]]:
+    def _prepared_batches(self, batches: list[Any]) -> Generator[list[Any]]:
         """Model inputs on the device; no-grad caches persist in `row["_cache"][variant]`."""
         reuse_cache = self.use_cache and not torch.is_grad_enabled()
         variant = self.active_variant

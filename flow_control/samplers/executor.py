@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Generator, Iterable, Iterator, Sequence
 from contextlib import closing
 from itertools import islice
 from typing import Any
@@ -192,7 +192,7 @@ if __name__ == "__main__":
             self.forwards: list[tuple[str | None, int]] = []
 
         @contextmanager
-        def use_variant(self, variant: str | None, /) -> Iterator[None]:
+        def use_variant(self, variant: str | None, /) -> Generator[None]:
             self.variant = variant
             try:
                 yield

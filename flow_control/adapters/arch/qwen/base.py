@@ -200,14 +200,14 @@ class QwenImageAdapter[TBatch: QwenImageBatch](
                 "clean_latents": torch.randn(
                     1,
                     img_len,
-                    self.transformer.config.in_channels,  # ty: ignore[unresolved-attribute]
+                    self.transformer.config["in_channels"],
                     device=self.device,
                     dtype=self.dtype,
                 ),
                 "prompt_embeds": torch.randn(
                     1,
                     text_length,
-                    self.transformer.config.joint_attention_dim,  # ty: ignore[unresolved-attribute]
+                    self.transformer.config["joint_attention_dim"],
                     device=self.device,
                     dtype=self.dtype,
                 ),

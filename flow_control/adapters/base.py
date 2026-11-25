@@ -108,9 +108,7 @@ class BaseModelAdapter[TModel: ModelMixin | PreTrainedModel, TBatch: Batch](
 
     @property
     def device(self) -> torch.device:
-        # Both bounds define `.device`, but ty checks the property descriptor
-        # against the whole `ModelMixin | PreTrainedModel` receiver at once.
-        return self.transformer.device  # ty: ignore[invalid-attribute-access]
+        return self.transformer.device
 
     @property
     def dtype(self) -> torch.dtype:

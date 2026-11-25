@@ -8,7 +8,7 @@
 
 import asyncio
 import io
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 
@@ -128,7 +128,7 @@ def create_app(config: RewardServerConfig) -> Starlette:
     }
 
     @asynccontextmanager
-    async def lifespan(app: Starlette) -> AsyncIterator[None]:
+    async def lifespan(app: Starlette) -> AsyncGenerator[None]:
         drainers = [asyncio.create_task(b.drain()) for b in batchers.values()]
         try:
             yield

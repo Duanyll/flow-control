@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any, ClassVar
 
@@ -130,7 +130,7 @@ class BaseNode(BaseModel):
     frame_type: ClassVar[type[Frame]] = Frame
 
     @contextmanager
-    def enter(self, row: Row) -> Iterator[Any]:
+    def enter(self, row: Row) -> Generator[Any]:
         frame = row["_frame"] = self.frame_type(self, row["_frame"])
         try:
             yield frame

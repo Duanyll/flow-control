@@ -39,8 +39,7 @@ class Flux1DConcatAdapter(Flux1Adapter[Flux1DConcatBatch]):
     def _install_modules(self, transformer: FluxTransformer2DModel) -> None:
         # Change shape of x_embedder layer before loading LoRA
         with torch.no_grad():
-            # diffusers' FrozenDict config exposes fields as attributes.
-            initial_input_channels: int = transformer.config.in_channels  # ty: ignore[unresolved-attribute]
+            initial_input_channels: int = transformer.config["in_channels"]
             new_linear = torch.nn.Linear(
                 self.input_dimension,
                 transformer.x_embedder.out_features,

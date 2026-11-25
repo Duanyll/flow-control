@@ -211,7 +211,7 @@ def _describe_dataframe(
                 if i >= max_items:
                     break
                 # pandas yields namedtuples here; its stub says plain tuple.
-                row_dict = row_tuple._asdict()  # ty: ignore[unresolved-attribute]
+                row_dict = row_tuple._asdict()  # ty: ignore[missing-attribute]
                 index_val = row_dict.pop("Index")
                 row_desc = recurse_fn(
                     row_dict,

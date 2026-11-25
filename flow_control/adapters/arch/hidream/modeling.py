@@ -136,9 +136,7 @@ if __name__ == "__main__":
 
     with torch.device("meta"):
         meta = HiDreamO1Transformer(config)
-    # As the meta-load path does. transformers wraps `to()` in functools.wraps,
-    # so ty reads the decorated signature as unbound.
-    meta.to(dtype=torch.bfloat16)  # ty: ignore[missing-argument]
+    meta.to(dtype=torch.bfloat16)  # as the meta-load path does
     meta.to_empty(device=torch.device("cpu"))
 
     for path, m in (("from_pretrained", loaded), ("meta + to_empty", meta)):

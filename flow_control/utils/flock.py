@@ -3,12 +3,12 @@ torch-free launch parent can take it too."""
 
 import fcntl
 import os
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 
 
 @contextmanager
-def exclusive_lock(path: str) -> Iterator[int]:
+def exclusive_lock(path: str) -> Generator[int]:
     """Hold an exclusive ``flock`` on ``path``, creating the file if needed; yields
     the locked descriptor.
 

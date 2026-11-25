@@ -40,9 +40,7 @@ class ClipScoreScorer(BaseScorer, LocalReward[Row, Tensor]):
         source = pretrained_dir(self.model_name) or self.model_name
         model = CLIPModel.from_pretrained(source)
         model.eval()
-        # transformers wraps `to()` in functools.wraps, so both checkers read the
-        # decorated signature as unbound and take `device` for `self`.
-        self._model = model.to(device)  # ty: ignore[invalid-argument-type]
+        self._model = model.to(device)
         self._processor = CLIPProcessor.from_pretrained(source)
 
         # Build image transform from processor config

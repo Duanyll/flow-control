@@ -29,7 +29,15 @@ import contextlib
 import queue
 import threading
 from collections import deque
-from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Generator,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field
 from typing import Any, Literal, NoReturn, Protocol, cast
 
@@ -671,7 +679,7 @@ if __name__ == "__main__":
             """``(active variant, rows)`` of every non-empty forward."""
 
         @contextmanager
-        def use_variant(self, name: str | None, /) -> Iterator[None]:
+        def use_variant(self, name: str | None, /) -> Generator[None]:
             previous = self.active_variant
             if name is not None:
                 self.active_variant = name

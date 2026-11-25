@@ -43,7 +43,7 @@ dev = [
     "seaborn>=0.13.2",
     "py-spy>=0.4.3",
     "scipy>=1.18.1",
-    "ty==0.0.74",
+    "ty>=0.0.109",
     "pytest>=9.2.0",
     "pytest-subtests>=0.15.0",
 ]
@@ -140,8 +140,10 @@ replace-imports-with-any = ["diffusers.utils.dummy_pt_objects"]
 strict-generic-narrowing = false
 
 [tool.ty.rules]
-# Pydantic discriminated unions require Literal overrides of `type` fields in subclasses.
-invalid-attribute-override = "ignore"
+# Pydantic subclasses narrow inherited fields: Literal `type` discriminators, a family's
+# own `library` or `HfModelLoader[...]`.
+incompatible-attribute-override = "ignore"
+incompatible-mutable-override = "ignore"
 # A suppression that no longer suppresses anything is dead weight; report it.
 unused-ignore-comment = "error"
 # HuggingFace officially uses private imports a lot, so we don't flag them.

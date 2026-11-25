@@ -14,7 +14,7 @@ desync the real model's collectives.
 import asyncio
 import random
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any, cast
 
@@ -41,7 +41,7 @@ class FakeModel:
         """``(variant, rows)`` of every forward call, empty ones included."""
 
     @contextmanager
-    def use_variant(self, name: str | None, /) -> Iterator[None]:
+    def use_variant(self, name: str | None, /) -> Generator[None]:
         previous = self.active_variant
         if name is not None:
             self.active_variant = name

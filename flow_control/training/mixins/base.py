@@ -1,7 +1,7 @@
 import os
 import pickle
 import random
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from functools import wraps
 from typing import Any, ClassVar
@@ -101,9 +101,9 @@ class BaseTrainer(BaseModel):
         """
         # ``model`` / ``seed_checkpoint_dir`` are declared by the diffusion
         # trainers that use this default; the VAE trainer overrides instead.
-        model = self.model  # ty: ignore[unresolved-attribute]
+        model = self.model  # ty: ignore[missing-attribute]
         model.load_transformer(device=torch.device("cpu"))
-        self.save_transformer_to_seed(model, self.seed_checkpoint_dir)  # ty: ignore[unresolved-attribute]
+        self.save_transformer_to_seed(model, self.seed_checkpoint_dir)  # ty: ignore[missing-attribute]
 
     def export_checkpoint(self, checkpoint_dir: str, output_dir: str) -> None:
         """Export a trained DCP checkpoint to HuggingFace format (``export``).
@@ -213,7 +213,7 @@ class BaseTrainer(BaseModel):
             devutil.set_rng_state(acc_state, self.device)
 
     @contextmanager
-    def profile_scope(self, tag: str, epoch: int | None = None) -> Iterator[None]:
+    def profile_scope(self, tag: str, epoch: int | None = None) -> Generator[None]:
         """Trace the block under ``profile`` when it is configured (and, given
         *epoch*, when that is the configured epoch); otherwise a no-op. The
         device is synchronized before the trace is exported so the block's tail
