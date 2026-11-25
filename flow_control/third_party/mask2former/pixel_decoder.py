@@ -1,6 +1,8 @@
 # MSDeformAttnPixelDecoder for Mask2Former.
 # Rewritten from mmdet/models/layers/msdeformattn_pixel_decoder.py.
-# Based on mmdet code, Copyright (c) OpenMMLab. All rights reserved.
+# Based on mmdet code, Copyright (c) OpenMMLab, Apache License 2.0:
+#   https://github.com/open-mmlab/mmdetection/blob/main/mmdet/models/layers/msdeformattn_pixel_decoder.py
+#   https://github.com/open-mmlab/mmdetection/blob/main/mmdet/models/layers/positional_encoding.py
 
 import math
 

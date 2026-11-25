@@ -1,5 +1,7 @@
 # Instance segmentation post-processing for Mask2Former.
-# Based on mmdet code, Copyright (c) OpenMMLab. All rights reserved.
+# Based on mmdet code, Copyright (c) OpenMMLab, Apache License 2.0:
+#   https://github.com/open-mmlab/mmdetection/blob/main/mmdet/models/seg_heads/panoptic_fusion_heads/maskformer_fusion_head.py
+#   https://github.com/open-mmlab/mmdetection/blob/main/mmdet/structures/mask/utils.py (mask2bbox)
 
 from dataclasses import dataclass, field
 

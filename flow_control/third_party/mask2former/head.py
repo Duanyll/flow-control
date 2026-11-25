@@ -1,6 +1,8 @@
 # Mask2FormerHead - inference only.
 # Rewritten from mmdet/models/dense_heads/mask2former_head.py.
-# Based on mmdet code, Copyright (c) OpenMMLab. All rights reserved.
+# Based on mmdet code, Copyright (c) OpenMMLab, Apache License 2.0:
+#   https://github.com/open-mmlab/mmdetection/blob/main/mmdet/models/dense_heads/mask2former_head.py
+#   https://github.com/open-mmlab/mmdetection/blob/main/mmdet/models/layers/transformer/mask2former_layers.py
 
 import torch
 import torch.nn as nn

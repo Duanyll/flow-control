@@ -1,7 +1,9 @@
 # Standalone transformer building blocks for Mask2Former.
 # Replaces mmcv FFN, MultiheadAttention, MultiScaleDeformableAttention
 # with pure PyTorch implementations.
-# Based on mmcv and mmdet code, Copyright (c) OpenMMLab. All rights reserved.
+# Based on mmcv and mmdet code, Copyright (c) OpenMMLab, Apache License 2.0:
+#   https://github.com/open-mmlab/mmcv/blob/main/mmcv/cnn/bricks/transformer.py
+#   https://github.com/open-mmlab/mmcv/blob/main/mmcv/ops/multi_scale_deform_attn.py
 
 import math
 import warnings

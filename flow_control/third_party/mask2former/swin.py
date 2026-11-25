@@ -1,6 +1,7 @@
 # Standalone SwinTransformer backbone for Mask2Former inference.
 # Rewritten from mmdet/models/backbones/swin.py as clean nn.Module classes.
-# Based on mmdet code, Copyright (c) OpenMMLab. All rights reserved.
+# Based on mmdet code, Copyright (c) OpenMMLab, Apache License 2.0:
+#   https://github.com/open-mmlab/mmdetection/blob/main/mmdet/models/backbones/swin.py
 
 import math
 from copy import deepcopy
