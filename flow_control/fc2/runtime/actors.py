@@ -1,0 +1,133 @@
+"""Named actors and typed, serializable dependencies."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Annotated, Any, get_args
+
+import torch
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    GetCoreSchemaHandler,
+    GetPydanticSchema,
+    PrivateAttr,
+    SerializeAsAny,
+)
+from pydantic_core import core_schema
+
+from flow_control.utils.registry import Registry, RegistryUnion
+
+if TYPE_CHECKING:
+    from .runtime import Runtime
+
+_current: ContextVar[Runtime] = ContextVar("fc2_runtime")
+
+
+def current() -> Runtime:
+    runtime = _current.get(None)
+    if runtime is None:
+        raise RuntimeError("No active FC2 runtime")
+    return runtime
+
+
+class Config(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, defer_build=True)
+
+
+class Actor(Config, revalidate_instances="always"):
+    """Public configuration rebuilds a fresh instance for each logical name.
+
+    Lifecycle hooks run on the device thread. A first load is followed by wake.
+    close must also release resources acquired by a partially failed load.
+    """
+
+    _name: str = PrivateAttr(default="")
+    _device: torch.device | None = PrivateAttr(default=None)
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def device(self) -> torch.device:
+        if self._device is None:
+            raise RuntimeError(f"Actor {self.name!r} has no local device")
+        return self._device
+
+    def load(self) -> None: ...
+    def sleep(self) -> None: ...
+    def wake(self, use: str) -> None: ...
+    def close(self) -> None: ...
+
+
+class Entry(Config):
+    """An application program. Its mutable state belongs to one main call."""
+
+    def validate_actors(self, actors: Mapping[str, Actor]) -> None: ...
+
+    async def main(self) -> Any:
+        raise NotImplementedError
+
+
+actor_registry = Registry("fc2.actor", base=Actor)
+entry_registry = Registry("fc2.entry", base=Entry)
+ActorSpec = SerializeAsAny[Annotated[Actor, RegistryUnion(actor_registry, "type")]]
+EntrySpec = SerializeAsAny[Annotated[Entry, RegistryUnion(entry_registry, "type")]]
+
+
+@dataclass(frozen=True, slots=True)
+class Binding[A: Actor]:
+    name: str
+    kind: type[A]
+
+    @classmethod
+    def schema(
+        cls, source: object, handler: GetCoreSchemaHandler
+    ) -> core_schema.CoreSchema:
+        (kind,) = get_args(source)
+        return core_schema.no_info_after_validator_function(
+            lambda name: cls(name, kind),
+            core_schema.no_info_before_validator_function(
+                lambda key: key.name if isinstance(key, Binding) else key,
+                core_schema.str_schema(min_length=1),
+            ),
+            serialization=core_schema.plain_serializer_function_ser_schema(
+                lambda key: key.name, return_schema=core_schema.str_schema()
+            ),
+        )
+
+    def resolve(self, actors: Mapping[str, Actor]) -> A:
+        actor = actors.get(self.name)
+        if not isinstance(actor, self.kind):
+            actual = type(actor).__name__ if actor is not None else "missing"
+            raise ValueError(
+                f"Actor {self.name!r} needs {self.kind.__name__}, got {actual}"
+            )
+        return actor
+
+    def get(self) -> A:
+        return self.resolve(current().actors)
+
+
+type ActorName[A: Actor] = Annotated[Binding[A], GetPydanticSchema(Binding.schema)]
+
+
+def check_bindings(value: Any, actors: Mapping[str, Actor], path: str) -> None:
+    """Walk only public configuration, before loading any resources."""
+    if isinstance(value, Binding):
+        try:
+            value.resolve(actors)
+        except ValueError as e:
+            raise ValueError(f"{path}: {e}") from e
+    elif isinstance(value, BaseModel):
+        for name in type(value).model_fields:
+            check_bindings(getattr(value, name), actors, f"{path}.{name}")
+    elif isinstance(value, Mapping):
+        for key, item in value.items():
+            check_bindings(item, actors, f"{path}.{key}")
+    elif isinstance(value, list | tuple):
+        for i, item in enumerate(value):
+            check_bindings(item, actors, f"{path}[{i}]")
