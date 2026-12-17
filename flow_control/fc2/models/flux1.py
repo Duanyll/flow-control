@@ -1,12 +1,15 @@
 """FLUX.1 velocity and shape-aware batching for packed T2I latents."""
 
+from functools import partial
 from itertools import groupby
-from typing import ClassVar, Literal
+from typing import Any, ClassVar, Literal, cast
 
 import torch
+import torch.distributed as dist
 from einops import rearrange
 from pydantic import PrivateAttr
-from torch import Tensor
+from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint
 
 from flow_control.fc2.runtime import Row, actor_registry
 
@@ -47,28 +50,68 @@ class Flux1(DiT):
         pretrained_model_id="black-forest-labs/FLUX.1-dev", subfolder="transformer"
     )
     guidance: float = 3.5
+    lora_target_modules: ClassVar[tuple[str, ...]] = _LORA_TARGETS
     _guided: bool = PrivateAttr(default=False)
     condition_keys: ClassVar[frozenset[str]] = frozenset(
         {"prompt_embeds", "pooled_prompt_embeds", "txt_ids", "img_ids"}
     )
 
-    def load(self) -> None:
+    def build_model(self, meta: bool) -> nn.Module:
         from diffusers import FluxTransformer2DModel
 
-        model = self.loader.build(FluxTransformer2DModel)
+        model = (
+            self.loader.skeleton(FluxTransformer2DModel)
+            if meta
+            else self.loader.build(FluxTransformer2DModel)
+        )
         self._guided = model.config["guidance_embeds"]
-        self.setup_learning(model, _LORA_TARGETS)
         if self.learn and self.learn.gradient_checkpointing:
-            model.enable_gradient_checkpointing()
+            # One loss can span multiple LoRA slots. Each block must recompute
+            # under its own forward's selector, independent of backward order.
+            model.enable_gradient_checkpointing(
+                self.pin_variant(partial(checkpoint, use_reentrant=False))
+            )
+        return model
 
-    def forward_batch(self, mode: str, rows: list[Row]) -> list[Tensor]:
+    def _padding(self) -> Row:
+        """One image token and one text token visit every FLUX block."""
+        cfg = cast(Any, self.model).config
+
+        def zeros(width: int) -> Tensor:
+            return torch.zeros(
+                (1, 1, width), device=self.device, dtype=self.loader.dtype
+            )
+
+        return Row(
+            image_size=(16, 16),
+            sigma=0.5,
+            noisy_latents=zeros(cfg["in_channels"]),
+            prompt_embeds=zeros(cfg["joint_attention_dim"]),
+            pooled_prompt_embeds=zeros(cfg["pooled_projection_dim"]).squeeze(1),
+        )
+
+    def forward_batch(self, rows: list[Row]) -> list[Tensor]:
+        groups = [list(group) for _, group in groupby(rows, key=_layout)]
+        mesh = self.mesh
+        count = len(groups)
+        if mesh is not None:
+            length = torch.tensor(count, device=self.device)
+            dist.all_reduce(length, op=dist.ReduceOp.MAX, group=mesh.get_group())
+            count = int(length.item())
         outputs = []
-        for _, group in groupby(rows, key=_layout):
-            outputs.extend(self._predict(list(group)).split(1))
+        for i in range(count):
+            batch = groups[i] if i < len(groups) else [self._padding()]
+            y = self._predict(batch)
+            if mesh is not None and torch.is_grad_enabled():
+                # Keep every rank's backward in reverse launch order. An empty
+                # sum is zero even if the padding output would have been NaN.
+                self._tail = y[:0].sum()
+            if i < len(groups):
+                outputs.extend(y.split(1))
         return outputs
 
     def _predict(self, rows: list[Row]) -> Tensor:
-        dtype = self.loader.dtype
+        dtype = torch.float32 if self.fp32_copy_active() else self.loader.dtype
 
         def batch(field: str) -> Tensor:
             values = [row[field] for row in rows]
@@ -76,6 +119,8 @@ class Flux1(DiT):
 
         first = rows[0]
         x = batch("noisy_latents")
+        if self._tail is not None and torch.is_grad_enabled():
+            x = x + self._tail.to(x.dtype)
         text = batch("prompt_embeds")
         txt_ids = first.get("txt_ids")
         if txt_ids is None:
@@ -105,7 +150,7 @@ class Flux1(DiT):
         else:
             sigma = torch.tensor(times, dtype=dtype).to(x.device, non_blocking=True)
         guidance = x.new_full((len(rows),), self.guidance) if self._guided else None
-        output = self.model(
+        output = self.module()(
             hidden_states=x,
             timestep=sigma,
             guidance=guidance,

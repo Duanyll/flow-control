@@ -31,3 +31,24 @@ class ModelLoader(Config):
             dtype=self.dtype,
             local_files_only=constants.HF_HUB_OFFLINE,
         )
+
+    def skeleton(self, cls: type[Any]) -> Any:
+        """Construct a diffusers model from the same subfolder without reading weights."""
+        import torch
+
+        config = cls.load_config(
+            self.pretrained_model_id,
+            subfolder=self.subfolder,
+            revision=self.revision,
+            local_files_only=constants.HF_HUB_OFFLINE,
+        )
+        with torch.device("meta"):
+            model = cls.from_config(config)
+        # Only the empty skeleton needs a dtype. Keep any protected submodules
+        # at construction precision, as the real loader does.
+        keep = getattr(cls, "_keep_in_fp32_modules", None) or ()
+        torch.nn.Module.to(model, dtype=self.dtype)
+        for name, module in model.named_modules():
+            if name.split(".")[-1] in keep:
+                module.float()
+        return model

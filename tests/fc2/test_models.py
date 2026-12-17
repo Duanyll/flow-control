@@ -2,10 +2,20 @@
 
 import asyncio
 from pathlib import Path
+from typing import Any
 
 import torch
 
-from flow_control.fc2.models import DiT, Flux1, Learning, LoRA, ModelLoader, Sampling
+from flow_control.fc2.models import (
+    AliasVariant,
+    DiT,
+    EmaVariant,
+    Flux1,
+    Learning,
+    LoRA,
+    ModelLoader,
+    Sampling,
+)
 from flow_control.fc2.runtime import ActorName, Binding, Entry, Row, Runtime, switch
 from flow_control.fc2.samplers import Grid
 
@@ -33,7 +43,7 @@ def write_tiny_flux(path: Path) -> None:
 class _FluxRun(Entry):
     policy: ActorName[DiT] = Binding("policy", DiT)
 
-    async def main(self) -> None:
+    async def main(self) -> dict[str, Any]:
         actor = self.policy.get()
         rng = torch.Generator().manual_seed(3)
         rows = [
@@ -49,19 +59,38 @@ class _FluxRun(Entry):
 
         # Same token count, different positional IDs. The third result needs
         # its own rotary grid even when all three requests arrive together.
-        batch = await asyncio.gather(*(actor.velocity("sample", row) for row in rows))
+        batch = await asyncio.gather(*(actor.velocity(row) for row in rows))
         for row, out in zip(rows, batch, strict=True):
             assert not out.requires_grad
-            torch.testing.assert_close(out, await actor.velocity("sample", row))
+            torch.testing.assert_close(out, await actor.velocity(row))
 
         async def update() -> None:
-            vs = await asyncio.gather(*(actor.velocity("train", row) for row in rows))
+            # A single backward spans two slots. Without pinned recomputation
+            # the second slot's gradients changed silently in the FLUX probe.
+            vs = await asyncio.gather(
+                *(actor.velocity(row, grad=True) for row in rows),
+                actor.velocity(rows[0], variant="other", grad=True),
+            )
             await actor.backward(torch.cat(vs).square().mean())
             await actor.step()
 
         await update()
         checkpoint = await actor.training_state()
-        assert all("lora_" in key for key in checkpoint["parameters"])
+        assert all(
+            ".lora." in key or key == "variant_counts.ema"
+            for key in checkpoint["parameters"]
+        )
+        assert checkpoint["parameters"]["variant_counts.ema"].item() == 1
+        base, ref, policy, ema = await asyncio.gather(
+            *(
+                actor.velocity(rows[0], variant=name)
+                for name in ("base", "ref", "default", "ema")
+            )
+        )
+        assert torch.equal(base, ref)
+        assert not torch.equal(base, policy)
+        assert not torch.equal(ema, policy)
+        assert not torch.equal(ema, base)
         await update()
         reference = await actor.training_state()
         assert any(
@@ -74,33 +103,45 @@ class _FluxRun(Entry):
         # A second use of the same snapshot must start from its original moments.
         await actor.restore(checkpoint)
         await switch("sample")
-        sample = Sampling(dit=self.policy, sampler=Grid(steps=1))
+        sample = Sampling(dit=self.policy, sampler=Grid(steps=1), variant="ema")
         sampled = await Sampling.model_validate_json(sample.model_dump_json())(rows[0])
         assert not sampled["latents"].requires_grad
+        torch.testing.assert_close(sampled["latents"], rows[0]["noisy_latents"] - ema)
         await switch("empty")
         await switch("train")
         await update()
         resumed = await actor.training_state()
         for key in ("parameters", "optimizer", "scheduler"):
             torch.testing.assert_close(resumed[key], reference[key])
+        return reference["optimizer"]["state"]
 
 
 def test_flux_velocity_and_update_after_sleep(tmp_path: Path) -> None:
     """A FLUX.1 actor must keep Adam moments and parameter identity across uses."""
     write_tiny_flux(tmp_path)
-    actor = Flux1(
-        loader=ModelLoader(pretrained_model_id=str(tmp_path), dtype=torch.float32),
-        learn=Learning(tune=LoRA(rank=2, alpha=1), lr_decay=0.8),
-        micro_batch_size=3,
-    )
-    Runtime(
-        actors={"policy": actor},
-        entry=_FluxRun(),
-        placements={
-            "train": {"policy": "train"},
-            "sample": {"policy": "sample"},
-            "empty": {},
-        },
-        initial="train",
-        device="cpu",
-    ).run()
+
+    def run(checkpointing: bool) -> dict[str, Any]:
+        actor = Flux1(
+            loader=ModelLoader(pretrained_model_id=str(tmp_path), dtype=torch.float32),
+            variants={
+                "default": LoRA(rank=2, alpha=1),
+                "other": LoRA(rank=2, alpha=1),
+                "ema": EmaVariant(decay=0.5),
+                "ref": AliasVariant(of="base"),
+            },
+            learn=Learning(lr_decay=0.8, gradient_checkpointing=checkpointing),
+            micro_batch_size=3,
+        )
+        return Runtime(
+            actors={"policy": actor},
+            entry=_FluxRun(),
+            placements={
+                "train": {"policy": "train"},
+                "sample": {"policy": "sample"},
+                "empty": {},
+            },
+            initial="train",
+            device="cpu",
+        ).run()
+
+    torch.testing.assert_close(run(True), run(False), rtol=0, atol=0)

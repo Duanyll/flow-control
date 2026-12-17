@@ -1,34 +1,17 @@
-"""Local trainable state. Only learned parameters and optimizer state travel to a checkpoint."""
+"""Local trainable state. Optimizer ownership follows placement and parameter identity."""
 
 from typing import Any, Literal
 
 import torch
-from pydantic import NonNegativeFloat, PositiveFloat, PositiveInt, PrivateAttr
+from pydantic import NonNegativeFloat, PositiveFloat, PrivateAttr
 from torch import Tensor, nn
 from torch.optim.lr_scheduler import ExponentialLR
 
-from flow_control.fc2.runtime import Actor, Config, op
+from flow_control.fc2.runtime import Config, op
 from flow_control.utils.tensor import deep_apply_tensor_fn
 from flow_control.utils.types import TorchDType
 
-
-class LoRA(Config):
-    type: Literal["lora"] = "lora"
-    rank: PositiveInt = 16
-    alpha: PositiveInt | None = None
-    target_modules: tuple[str, ...] | None = None
-
-    def attach(self, model: nn.Module, defaults: tuple[str, ...]) -> None:
-        from peft import LoraConfig, inject_adapter_in_model
-
-        config = LoraConfig(
-            r=self.rank,
-            lora_alpha=self.alpha if self.alpha is not None else self.rank,
-            target_modules=list(
-                defaults if self.target_modules is None else self.target_modules
-            ),
-        )
-        inject_adapter_in_model(config, model)
+from .variants import VariantsMixin
 
 
 class AdamW(Config):
@@ -41,7 +24,6 @@ class AdamW(Config):
 
 
 class Learning(Config):
-    tune: LoRA = LoRA()
     trainable_dtype: TorchDType | None = None
     optimizer: AdamW = AdamW()
     clip_grad_norm: NonNegativeFloat = 1.0
@@ -49,65 +31,29 @@ class Learning(Config):
     gradient_checkpointing: bool = True
     seed: int = 0
 
-    def prepare(self, model: nn.Module, targets: tuple[str, ...]) -> None:
-        # Inject on CPU before device placement. Isolate initialization from other actors.
-        with torch.random.fork_rng(devices=[]):
-            torch.random.default_generator.manual_seed(self.seed)
-            self.tune.attach(model, targets)
-        if self.trainable_dtype is not None:
-            from flow_control.utils.upcasting import cast_trainable_parameters
-
-            cast_trainable_parameters(model, self.trainable_dtype)
-
 
 def _snapshot(state: dict[str, Any]) -> dict[str, Any]:
     """A checkpoint can outlive the next update even when training on CPU."""
     return deep_apply_tensor_fn(state, lambda t: t.detach().to("cpu", copy=True))
 
 
-class LearnableMixin(Actor):
+class LearnableMixin(VariantsMixin):
     learn: Learning | None = None
     _optimizer: torch.optim.Optimizer | None = PrivateAttr(default=None)
     _scheduler: ExponentialLR | None = PrivateAttr(default=None)
     _trainable: dict[str, nn.Parameter] = PrivateAttr(default_factory=dict)
     _parked: dict[str, Any] | None = PrivateAttr(default=None)
-    _model: nn.Module | None = PrivateAttr(default=None)
-
-    @property
-    def model(self) -> nn.Module:
-        if self._model is None:
-            raise RuntimeError(f"Actor {self.name!r} has no loaded model")
-        return self._model
-
-    def setup_learning(self, model: nn.Module, targets: tuple[str, ...]) -> None:
-        self._model = model.requires_grad_(False)
-        if self.learn is not None:
-            self.learn.prepare(model, targets)
-
-    def wake(self, use: str) -> None:
-        if use not in {"default", "sample", "train"}:
-            raise ValueError(f"Unknown model use {use!r} for actor {self.name!r}")
-        if use == "train" and self.learn is None:
-            raise ValueError(f"Actor {self.name!r} requires 'learn' to train")
-        if use == "sample":
-            self._park_training()
-        self.model.to(self.device)
-        if use != "sample":
-            self._enable_training(self.model)
-
-    def sleep(self) -> None:
-        self._park_training()
-        self.model.cpu()
-
-    def close(self) -> None:
-        self._release_training()
-        self._model = None
+    _tail: Tensor | None = PrivateAttr(default=None)
 
     def _enable_training(self, model: nn.Module) -> None:
         """Build after placement. A device move can replace Parameter objects."""
         if self.learn is None or self._optimizer is not None:
             return
         self._trainable = {n: p for n, p in model.named_parameters() if p.requires_grad}
+        if not self._trainable:
+            raise ValueError(
+                f"Actor {self.name!r} has 'learn' but no trainable parameters. Declare a trainable LoRA in variants or train the base."
+            )
         self._optimizer = self.learn.optimizer.build(list(self._trainable.values()))
         self._scheduler = ExponentialLR(self._optimizer, gamma=self.learn.lr_decay)
         if self._parked is not None:
@@ -143,6 +89,13 @@ class LearnableMixin(Actor):
 
     @op
     def backward(self, loss: Tensor) -> None:
+        # Empty shard participants still own zero-contribution forwards.
+        if self._tail is not None:
+            loss = loss + self._tail
+            self._tail = None
+        # A no-grad call may have changed the mode since the training forward.
+        if not self.model.training:
+            self.model.train()
         loss.backward()
 
     @op
@@ -156,6 +109,7 @@ class LearnableMixin(Actor):
                 self._trainable.values(), self.learn.clip_grad_norm
             )
         self._optimizer.step()
+        self.update_variants("step")
         self._scheduler.step()
         self._optimizer.zero_grad(set_to_none=True)
 
@@ -165,8 +119,8 @@ class LearnableMixin(Actor):
         assert self.learn is not None
         return _snapshot(
             {
-                "parameters": self._trainable,
-                "tune": self.learn.tune.model_dump(mode="json"),
+                "parameters": self.checkpoint_weights(),
+                "variants": self.variant_config(),
                 **state,
             }
         )
@@ -179,19 +133,18 @@ class LearnableMixin(Actor):
                 "Training needs 'learn' and a resident training optimizer"
             )
         saved = state["parameters"]
+        weights = self.checkpoint_weights()
         # AdamW assigns moments positionally. Check the order as well as the names.
-        if state["tune"] != self.learn.tune.model_dump(mode="json") or list(
-            saved
-        ) != list(self._trainable):
-            raise ValueError(
-                "Checkpoint LoRA configuration or trainable parameter order differs"
-            )
-        for name, parameter in self._trainable.items():
+        if state.get("variants") != self.variant_config() or list(saved) != list(
+            weights
+        ):
+            raise ValueError("Checkpoint variants or parameter order differ")
+        for name, parameter in weights.items():
             if saved[name].shape != parameter.shape:
                 raise ValueError(
                     f"Checkpoint parameter {name} has shape {saved[name].shape}, expected {parameter.shape}"
                 )
-        for name, parameter in self._trainable.items():
+        for name, parameter in weights.items():
             parameter.copy_(saved[name])
         # AdamW can reuse the CPU step counters and same-device moments it loads.
         # The caller retains ownership of its checkpoint across future steps.
