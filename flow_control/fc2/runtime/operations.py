@@ -1,12 +1,13 @@
 """Typed device methods and value-only coroutine entry points."""
 
+import asyncio
 from collections.abc import Callable, Coroutine, Hashable
 from functools import partial, wraps
 from typing import Any, Concatenate, Protocol, overload
 
 import torch
 
-from .actors import Actor, current
+from .actors import Actor, Config, check_bindings, current, programs
 from .device import upload
 from .row import map_tensors
 
@@ -24,7 +25,7 @@ class _Op:
         return call
 
     def batch[A: Actor, M: Hashable, I, O](
-        self, *, limit: str | int
+        self, *, limit: str | int, sharded: bool = False
     ) -> Callable[
         [Callable[[A, M, list[I]], list[O]]],
         Callable[[A, M, I], Coroutine[Any, Any, O]],
@@ -38,6 +39,8 @@ class _Op:
             async def call(actor: A, mode: M, item: I) -> O:
                 rt = current()
                 with rt.call(actor):
+                    if sharded and actor.mesh is not None:
+                        return await rt.shard.submit(actor, call.__name__, mode, item)
                     key = (actor.name, fn, mode)
                     post = rt.queue.batches.get(key)
                     if post is None:
@@ -48,6 +51,8 @@ class _Op:
                         rt.queue.batches[key] = post
                     return await post(item)
 
+            if sharded:
+                call.__dict__["__fc2_sharded__"] = fn, limit
             return call
 
         return decorate
@@ -77,26 +82,84 @@ def rpc[**P, T](
 
 
 @overload
-def rpc(*, inputs: str) -> _RpcDecorator: ...
+def rpc(*, inputs: str | None = None, on: str | None = None) -> _RpcDecorator: ...
 
 
-def rpc(fn: Callable[..., Any] | None = None, /, *, inputs: str | None = None) -> Any:
-    """Export an actor coroutine. Apply its request projection even on the local path."""
+def rpc(
+    fn: Callable[..., Any] | None = None,
+    /,
+    *,
+    inputs: str | None = None,
+    on: str | None = None,
+) -> Any:
+    """Export one method. A program's on field identifies its bound actor."""
 
     def decorate(method: Callable[..., Any]) -> Any:
         @wraps(method)
-        async def call(actor: Actor, *args: Any, **kwargs: Any) -> Any:
-            with current().call(actor):
-                if inputs is not None:
-                    args = getattr(actor, inputs)(*args, **kwargs)
-                    kwargs = {}
-                args, kwargs = map_tensors(
-                    (args, kwargs), lambda t: upload(_inference_value(t), actor.device)
+        async def call(obj: Config, *args: Any, **kwargs: Any) -> Any:
+            rt = current()
+            actor = getattr(obj, on).get() if on else obj
+            if not isinstance(actor, Actor):
+                raise TypeError("A program RPC requires on=<actor field>")
+            if inputs is not None:
+                args = getattr(obj, inputs)(*args, **kwargs)
+                kwargs = {}
+            dest = rt.destination(actor)
+            if dest == rt.world.rank:
+                return await execute(actor, obj, method, args, kwargs)
+            payload = None
+            if on:
+                cls = type(obj)
+                payload = (
+                    f"{cls.__module__}.{cls.__qualname__}",
+                    obj.model_dump(mode="json"),
                 )
-                result = await method(actor, *args, **kwargs)
-                return map_tensors(result, _inference_value)
+            values = map_tensors((args, kwargs), _inference_value)
+            # A cancelled caller cannot retract work already launched on a peer.
+            # Join its reply before an entry can switch the receiving placement.
+            request = asyncio.create_task(
+                rt.peers.request(
+                    dest, "rpc", actor.name, call.__name__, payload, values
+                )
+            )
+            try:
+                result = await asyncio.shield(request)
+            except asyncio.CancelledError:
+                await request
+                raise
+            return map_tensors(result, lambda t: upload(t, rt.world.device))
 
-        call.__dict__["__fc2_rpc__"] = True
+        call.__dict__["__fc2_rpc__"] = method
+        call.__dict__["__fc2_on__"] = on
         return call
 
     return decorate if fn is None else decorate(fn)
+
+
+async def execute(
+    actor: Actor, obj: Config, method: Callable[..., Any], args: tuple, kwargs: dict
+) -> Any:
+    with current().call(actor):
+        args, kwargs = map_tensors(
+            (args, kwargs), lambda t: upload(_inference_value(t), actor.device)
+        )
+        return map_tensors(await method(obj, *args, **kwargs), _inference_value)
+
+
+async def receive(
+    name: str, method: str, program: tuple[str, dict] | None, values: tuple
+) -> Any:
+    """Execute the original body at destination without routing or projecting twice."""
+    rt = current()
+    actor = rt.actors[name]
+    obj: Config = actor
+    if program:
+        cls, fields = program
+        obj = programs[cls].model_validate(fields)
+        check_bindings(obj, rt.actors, cls)
+    fn = getattr(type(obj), method, None)
+    body = getattr(fn, "__fc2_rpc__", None)
+    on = getattr(fn, "__fc2_on__", None)
+    if body is None or (getattr(obj, on).get() if on else obj) is not actor:
+        raise ValueError(f"Invalid RPC target {name}.{method}")
+    return await execute(actor, obj, body, *values)

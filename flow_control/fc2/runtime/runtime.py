@@ -1,10 +1,10 @@
-"""The local runtime owns a device queue, named actors and a single application loop."""
+"""A runtime owns one device queue, its resident actors and a single application loop."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Generator
-from contextlib import ExitStack, contextmanager
+from collections.abc import AsyncGenerator, Generator
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from typing import Any, Literal, Self
 
 import torch
@@ -21,9 +21,17 @@ from .actors import (
     current,
 )
 from .device import DeviceQueue
+from .peers import Peers
+from .shard import Shard
+from .world import World
 
 
-class Placement(RootModel[dict[str, str]]):
+class Target(Config):
+    use: str = "default"
+    ranks: tuple[int, ...] = Field(min_length=1)
+
+
+class Placement(RootModel[dict[str, str | Target]]):
     """Local target uses keyed by actor name. Omitted actors can sleep."""
 
 
@@ -35,7 +43,14 @@ class Runtime(Config):
     batch_wait_seconds: float = Field(default=0.001, ge=0, allow_inf_nan=False)
     placements: dict[str, Placement] = Field(default_factory=dict)
     initial: str | None = None
+    sharded: tuple[str, ...] = ()
 
+    _world: World = PrivateAttr()
+    _peers: Peers = PrivateAttr()
+    _shard: Shard = PrivateAttr()
+    _placement: str | None = PrivateAttr(default=None)
+    _targets: dict[str, str | Target] = PrivateAttr(default_factory=dict)
+    _cursor: dict[str, int] = PrivateAttr(default_factory=dict)
     _queue: DeviceQueue | None = PrivateAttr(default=None)
     _loaded: list[Actor] = PrivateAttr(default_factory=list)
     _ready: dict[str, str] = PrivateAttr(default_factory=dict)
@@ -64,6 +79,8 @@ class Runtime(Config):
         check_bindings(self.actors, self.actors, "actors")
         check_bindings(self.entry, self.actors, "entry")
         self.entry.validate_actors(self.actors)
+        if unknown := set(self.sharded) - self.actors.keys():
+            raise ValueError(f"Unknown sharded actors {sorted(unknown)}")
         for name, placement in self.placements.items():
             missing = placement.root.keys() - self.actors.keys()
             if missing:
@@ -73,6 +90,26 @@ class Runtime(Config):
         if self.initial is not None and self.initial not in self.placements:
             raise ValueError(f"Unknown initial placement {self.initial!r}")
         return self
+
+    @property
+    def peers(self) -> Peers:
+        return self._peers
+
+    @property
+    def world(self) -> World:
+        return self._world
+
+    @property
+    def shard(self) -> Shard:
+        return self._shard
+
+    def destination(self, actor: Actor) -> int:
+        target = self._targets.get(actor.name)
+        if isinstance(target, Target) and self.world.rank not in target.ranks:
+            index = self._cursor.get(actor.name, self.world.rank)
+            self._cursor[actor.name] = index + 1
+            return target.ranks[index % len(target.ranks)]
+        return self.world.rank
 
     @property
     def queue(self) -> DeviceQueue:
@@ -94,12 +131,28 @@ class Runtime(Config):
         finally:
             self._busy -= 1
 
-    def _apply(self, target: dict[str, str]) -> None:
+    def _apply(self, placement: str | None) -> None:
+        self._placement = placement
+        self._targets = (
+            self.placements[placement].root
+            if placement is not None
+            else dict.fromkeys(self.actors, "default")
+        )
+        target = {}
+        for name, rule in self._targets.items():
+            if isinstance(rule, str):
+                target[name] = rule
+            elif self.world.rank in rule.ranks:
+                target[name] = rule.use
         # Lifecycle changes happen on the device thread, after already-launched work.
         for name in self._ready:
             if name not in target:
                 self.actors[name].sleep()
-        for name, use in target.items():
+        # Park the optimizer on a retained policy before bringing new actors in.
+        order = [name for name in target if name in self._ready]
+        order.extend(name for name in target if name not in self._ready)
+        for name in order:
+            use = target[name]
             if self._ready.get(name) == use:
                 continue
             actor = self.actors[name]
@@ -110,17 +163,42 @@ class Runtime(Config):
             actor.wake(use)
         self._ready = target.copy()
 
-    async def switch(self, name: str) -> None:
-        """Called at an application-owned boundary, never inferred from queue idleness."""
-        if name not in self.placements:
-            raise ValueError(f"Unknown placement {name!r}")
+    async def boundary(self, label: str) -> None:
+        # While waiting for other entries we may still be serving their requests.
+        await self.peers.drain()
+        await self.world.agree(label)
         if self._busy or self._switching:
             raise RuntimeError("Join active actor calls before switching placements")
+
+    async def switch(self, name: str | None) -> None:
+        if name is not None and name not in self.placements:
+            raise ValueError(f"Unknown placement {name!r}")
+        await self.boundary(f"switch {name!r}")
         self._switching = True
-        # A failed or cancelled switch can leave resources partially moved.
-        # Keep calls blocked until run() closes all loaded actors.
-        await self.queue.submit(self._apply, self.placements[name].root)
+        await self.queue.submit(self._apply, name)
         self._switching = False
+        await self.world.barrier()
+
+    @asynccontextmanager
+    async def placement(self, name: str | None) -> AsyncGenerator[None]:
+        previous = self._placement
+        if name is not None:
+            await self.switch(name)
+        else:
+            await self.boundary("phase begin")
+        try:
+            yield
+        except BaseException as error:
+            if self.world.size > 1:
+                try:
+                    await self.world.agree("phase failed")
+                except RuntimeError as peer_error:
+                    error.add_note(str(peer_error))
+            raise
+        if name is None:
+            await self.boundary("phase done")
+        else:
+            await self.switch(previous)
 
     async def invoke(self, name: str, method: str, /, *args: Any, **kwargs: Any) -> Any:
         """Local receiver for a call addressed by actor and exported method."""
@@ -149,25 +227,31 @@ class Runtime(Config):
         kind = self.device
         if kind == "auto":
             kind = "cuda" if torch.cuda.is_available() else "cpu"
-        device = (
-            torch.device(kind, torch.cuda.current_device())
-            if kind == "cuda"
-            else torch.device("cpu")
-        )
+        self._world = World(kind)
+        self._peers = Peers()
+        self._shard = Shard()
+        for placement in self.placements.values():
+            for name, target in placement.root.items():
+                if isinstance(target, Target):
+                    ranks = set(target.ranks)
+                    if not ranks.issubset(range(self.world.size)) or len(ranks) != len(
+                        target.ranks
+                    ):
+                        raise ValueError(f"Invalid ranks for {name}: {target.ranks}")
+                    if name in self.sharded and len(ranks) != self.world.size:
+                        raise ValueError(f"Sharded actor {name} needs all ranks")
         token = _current.set(self)
         try:
-            self._queue = DeviceQueue(device, self.batch_wait_seconds)
-            target = (
-                self.placements[self.initial].root
-                if self.initial is not None
-                else dict.fromkeys(self.actors, "default")
-            )
+            self.world.open()
+            self._queue = DeviceQueue(self.world.device, self.batch_wait_seconds)
             try:
-                self._apply(target)
-                return self.queue.run(self.entry.main())
+                self._apply(self.initial)
+                return self.queue.run(self.peers.serve())
             finally:
                 self._close()
         finally:
+            self.world.close()
+            self._cursor.clear()
             self._loaded.clear()
             self._ready.clear()
             self._switching = False

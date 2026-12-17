@@ -17,6 +17,7 @@ from pydantic import (
     SerializeAsAny,
 )
 from pydantic_core import core_schema
+from torch.distributed.device_mesh import DeviceMesh
 
 from flow_control.utils.registry import Registry, RegistryUnion
 
@@ -33,8 +34,16 @@ def current() -> Runtime:
     return runtime
 
 
+programs: dict[str, type[Config]] = {}
+
+
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, defer_build=True)
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if any(getattr(fn, "__fc2_on__", None) for fn in vars(cls).values()):
+            programs[f"{cls.__module__}.{cls.__qualname__}"] = cls
 
 
 class Actor(Config, revalidate_instances="always"):
@@ -56,6 +65,11 @@ class Actor(Config, revalidate_instances="always"):
         if self._device is None:
             raise RuntimeError(f"Actor {self.name!r} has no local device")
         return self._device
+
+    @property
+    def mesh(self) -> DeviceMesh | None:
+        rt = current()
+        return rt.world.mesh if self.name in rt.sharded else None
 
     def load(self) -> None: ...
     def sleep(self) -> None: ...

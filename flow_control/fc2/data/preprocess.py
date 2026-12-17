@@ -12,7 +12,7 @@ from flow_control.data.writer import (
     finalize_cache,
     prepare_output_dir,
 )
-from flow_control.fc2.runtime import Entry, Row, entry_registry, for_each, host
+from flow_control.fc2.runtime import Entry, Row, current, entry_registry, for_each, host
 
 from .readers import Cache, MapRows
 
@@ -41,6 +41,9 @@ class Preprocess(Entry):
     concurrency: PositiveInt = 4
 
     async def main(self) -> None:
+        if current().world.rank:
+            # One writer owns the cache. Other ranks continue serving encoders.
+            return
         transform = self.data.transform
         metadata = {
             "backend": "directory",
