@@ -2,67 +2,32 @@
 
 import asyncio
 import random
-import tempfile
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Mapping
 from itertools import islice
-from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
-import torch
-from pydantic import PositiveFloat, PositiveInt
+from pydantic import PositiveInt
 
-from flow_control.fc2.data import Reader
-from flow_control.fc2.models import LearnableMixin
-from flow_control.fc2.runtime import Config, Row
+from flow_control.fc2.data import Data, Reader
+from flow_control.fc2.runtime import Actor, Entry, Row, current, entry_registry
 from flow_control.utils.logging import get_logger
+
+from .checkpoint import Checkpoint
+from .sft import SFT, Update
+from .validation import Validation
 
 logger = get_logger(__name__)
 
 
-@dataclass(frozen=True)
-class Update:
-    """One optimizer update, including its possibly short final microbatch."""
-
-    rows: AsyncIterator[list[Row]]
-    seed: int
-    epoch: int
-    loss_scale: float
-
-
-class Checkpoint(Config):
-    """Atomically replace a single restart file at intervals and at completion."""
-
-    path: Path
-    seconds: PositiveFloat = 1800
-    resume: bool = False
-
-    def write(self, state: dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=self.path.parent) as directory:
-            tmp = Path(directory, "checkpoint.pt")
-            torch.save(state, tmp)
-            tmp.replace(self.path)
-
-    async def restore(self, model: LearnableMixin, plan: dict[str, int]) -> int:
-        state = await asyncio.to_thread(
-            torch.load, self.path, map_location="cpu", weights_only=True
-        )
-        for key, value in plan.items():
-            if state[key] != value:
-                raise ValueError(
-                    f"Cannot resume {self.path}: {key} changed from {state[key]} to {value}"
-                )
-        await model.restore(state["model"])
-        return state["step"]
-
-
-class Steps(Config):
+@entry_registry.register("steps")
+class Steps(Entry):
     """Each epoch visits each row once. The last update uses the remaining rows."""
 
     type: Literal["steps"] = "steps"
+    data: Data
+    dynamics: SFT
     steps: PositiveInt
     batch: PositiveInt
     micro_batch: PositiveInt = 1
@@ -70,6 +35,13 @@ class Steps(Config):
     shuffle: bool = True
     concurrency: PositiveInt = 4
     checkpoint: Checkpoint | None = None
+    validation: Validation | None = None
+
+    def validate_actors(self, actors: Mapping[str, Actor]) -> None:
+        if self.dynamics.dit.resolve(actors).learn is None:
+            raise ValueError(
+                f"SFT requires 'learn' on actor {self.dynamics.dit.name!r}"
+            )
 
     def order(self, size: int, epoch: int) -> list[int]:
         indices = list(range(size))
@@ -80,63 +52,92 @@ class Steps(Config):
     async def _rows(
         self, tasks: asyncio.TaskGroup, data: Reader, indices: list[int]
     ) -> AsyncIterator[list[Row]]:
-        """Overlap fetching/encoding with training but consume in plan order."""
-        source = iter(indices)
+        """Overlap local reads with training and give every rank the same number of rounds."""
+        world = current().world
+        source = iter(indices[world.rank :: world.size])
         pending = deque(
             tasks.create_task(data.get(i)) for i in islice(source, self.concurrency)
         )
-        batch = []
-        while pending:
-            batch.append(await pending.popleft())
-            if (index := next(source, None)) is not None:
-                pending.append(tasks.create_task(data.get(index)))
-            if len(batch) == self.micro_batch or not pending:
-                yield batch
-                batch = []
+        for _ in range(0, len(indices), self.micro_batch * world.size):
+            batch = []
+            while pending and len(batch) < self.micro_batch:
+                batch.append(await pending.popleft())
+                if (index := next(source, None)) is not None:
+                    pending.append(tasks.create_task(data.get(index)))
+            yield batch
 
-    async def run(
-        self,
-        data: Reader,
-        update: Callable[[Update], Awaitable[float]],
-        model: LearnableMixin,
-    ) -> float | None:
-        size = len(data)
-        if size == 0:
-            raise ValueError("Training requires at least one row")
-        plan = dict(size=size, batch=self.batch, shuffle=self.shuffle, seed=self.seed)
-        checkpoint = self.checkpoint
-        step = 0
-        if checkpoint and checkpoint.resume:
-            step = await checkpoint.restore(model, plan)
-            logger.info("Resumed step %d from %s", step, checkpoint.path)
-
-        # Only the committed step matters. Epoch permutations are reproducible,
-        # so an interrupted prefetch never skips or duplicates a training row.
+    async def _batches(
+        self, size: int, step: int
+    ) -> AsyncIterator[tuple[int, list[int], bool]]:
+        # Epoch permutations are reproducible, so interrupted prefetch never
+        # skips or duplicates a training row.
         per_epoch = (size + self.batch - 1) // self.batch
-        last_save = time.monotonic()
-        loss = None
         while step < self.steps:
             epoch, offset = divmod(step, per_epoch)
             order = await asyncio.to_thread(self.order, size, epoch)
             for start in range(offset * self.batch, size, self.batch):
-                indices = order[start : start + self.batch]
-                async with asyncio.TaskGroup() as tasks:
-                    rows = self._rows(tasks, data, indices)
-                    loss = await update(
-                        Update(rows, self.seed, epoch, 1.0 / len(indices))
-                    )
+                end = start + self.batch
+                yield epoch, order[start:end], end >= size
                 step += 1
-                logger.info("step %d/%d  train/loss %.7g", step, self.steps, loss)
-                if checkpoint and (
-                    step == self.steps
-                    or time.monotonic() - last_save >= checkpoint.seconds
-                ):
-                    await asyncio.to_thread(
-                        checkpoint.write,
-                        {**plan, "step": step, "model": await model.training_state()},
-                    )
-                    last_save = time.monotonic()
-                    logger.info("Saved step %d to %s", step, checkpoint.path)
                 if step == self.steps:
                     break
+
+    async def main(self) -> float | None:
+        world = current().world
+        model = self.dynamics.dit.get()
+        if world.size > 1 and (model.mesh is None or model.mesh.size() != world.size):
+            raise ValueError(
+                "Distributed Steps needs a policy sharded over the whole world"
+            )
+        if self.checkpoint:
+            self.checkpoint.check_path()
+
+        async with self.data.open() as data:
+            if len(data) == 0:
+                raise ValueError("Training requires at least one row")
+            plan = dict(
+                size=len(data), batch=self.batch, shuffle=self.shuffle, seed=self.seed
+            )
+            step = 0
+            if self.checkpoint and self.checkpoint.resume:
+                step = await self.checkpoint.restore(model, plan)
+                logger.info("Resumed step %d from %s", step, self.checkpoint.path)
+            return await self._run(data, plan, step)
+
+    async def _run(self, data: Reader, plan: dict[str, int], step: int) -> float | None:
+        world = current().world
+        model = self.dynamics.dit.get()
+        checkpoint = self.checkpoint
+        last_save = time.monotonic()
+        loss = None
+        pending = None
+        try:
+            async for epoch, indices, end_epoch in self._batches(len(data), step):
+                async with asyncio.TaskGroup() as tasks:
+                    rows = self._rows(tasks, data, indices)
+                    # FSDP averages across ranks. Use the true global count,
+                    # including when the last round has an empty rank.
+                    loss = await self.dynamics.update(
+                        Update(rows, self.seed, epoch, world.size / len(indices))
+                    )
+                step += 1
+                if end_epoch:
+                    await model.update_epoch()
+                if world.rank == 0:
+                    logger.info("step %d/%d  train/loss %.7g", step, self.steps, loss)
+                if checkpoint and (
+                    step == self.steps
+                    or await world.broadcast(
+                        time.monotonic() - last_save >= checkpoint.seconds
+                    )
+                ):
+                    if pending is not None:
+                        await asyncio.shield(pending)
+                    pending = await checkpoint.save(model, plan, step)
+                    last_save = time.monotonic()
+                if self.validation is not None:
+                    await self.validation.run(step)
+        finally:
+            if pending is not None:
+                await pending
         return loss

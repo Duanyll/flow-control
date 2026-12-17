@@ -3,11 +3,12 @@
 import asyncio
 from typing import Annotated, Any, Literal
 
+import torch
 from einops import rearrange
 from pydantic import Field, SerializeAsAny, field_validator
 from torch import Tensor
 
-from flow_control.fc2.runtime import ActorName, Binding, Config, Row, upload
+from flow_control.fc2.runtime import ActorName, Binding, Config, Row, current, upload
 from flow_control.utils.registry import Registry, RegistryUnion
 from flow_control.utils.resize import ResolutionList, resize_to_closest_resolution
 
@@ -51,11 +52,52 @@ _WIDE = [
 ]
 
 
-@preset_registry.register("flux1")
-class Flux1Preset(BasePreset):
-    type: Literal["flux1"] = "flux1"
+class Flux1Text(Config):
+    """Prompt conditioning needs just the two text encoders."""
+
     t5: ActorName[T5] = Field(default="t5", validate_default=True)
     clip: ActorName[CLIP] = Field(default="clip", validate_default=True)
+
+    async def encode_prompt(self, prompt: str) -> Row:
+        async with asyncio.TaskGroup() as tasks:
+            text = tasks.create_task(self.t5.get().encode(prompt))
+            pooled = tasks.create_task(self.clip.get().encode(prompt))
+        return Row(prompt_embeds=text.result(), pooled_prompt_embeds=pooled.result())
+
+
+class Flux1Decode(Config):
+    """Packed FLUX.1 latent layout. Cached conditions only need this binding."""
+
+    type: Literal["flux1"] = "flux1"
+    vae: ActorName[Flux1VAE] = Field(default="vae", validate_default=True)
+
+    def noise(self, size: tuple[int, int], seed: int) -> Tensor:
+        h, w = size
+        return torch.randn(
+            1,
+            (h // 16) * (w // 16),
+            64,
+            generator=torch.Generator().manual_seed(seed),
+            dtype=torch.float32,
+            device="cpu",
+        )
+
+    async def __call__(self, latents: Tensor, size: tuple[int, int]) -> Tensor:
+        h, w = size
+        z = rearrange(
+            latents,
+            "b (h w) (c ph pw) -> b c (h ph) (w pw)",
+            h=h // 16,
+            w=w // 16,
+            ph=2,
+            pw=2,
+        )
+        return await self.vae.get().decode(z)
+
+
+@preset_registry.register("flux1")
+class Flux1Preset(Flux1Text, BasePreset):
+    type: Literal["flux1"] = "flux1"
     vae: ActorName[Flux1VAE] = Field(default="vae", validate_default=True)
     preferred_resolutions: ResolutionList = [
         *_WIDE,
@@ -70,20 +112,14 @@ class Flux1Preset(BasePreset):
             raise ValueError("FLUX.1 resolutions need positive multiples of 16")
         return sizes
 
-    async def encode_prompt(self, prompt: str) -> Row:
-        async with asyncio.TaskGroup() as tasks:
-            text = tasks.create_task(self.t5.get().encode(prompt))
-            pooled = tasks.create_task(self.clip.get().encode(prompt))
-        return Row(prompt_embeds=text.result(), pooled_prompt_embeds=pooled.result())
-
     async def encode_image(self, image: Tensor) -> Row:
-        vae = self.vae.get()
         # PlainDirectorySource stores bf16. FC1's ImageTensor promotes it
         # before interpolation and normalization, then the VAE casts once.
+        # Resize locally. The selected VAE may have no device on this rank.
         resized = resize_to_closest_resolution(
-            upload(image, vae.device).float(), self.preferred_resolutions
+            upload(image, current().world.device).float(), self.preferred_resolutions
         )
-        latent = await vae.encode(resized)
+        latent = await self.vae.get().encode(resized)
         return Row(
             image_size=tuple(resized.shape[-2:]),
             clean_latents=rearrange(

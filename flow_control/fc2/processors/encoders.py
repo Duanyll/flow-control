@@ -151,3 +151,16 @@ class Flux1VAE(FrozenEncoder):
         x = model.encode(pixels).latent_dist.mode()
         latents = (x - model.config["shift_factor"]) * model.config["scaling_factor"]
         return list(latents.split(1))
+
+    @rpc
+    async def decode(self, latent: Tensor) -> Tensor:
+        return await self._decode(tuple(latent.shape[1:]), latent)
+
+    @op.batch(limit="micro_batch_size")
+    @torch.no_grad()
+    def _decode(self, shape: tuple[int, ...], latents: list[Tensor]) -> list[Tensor]:
+        model = cast("AutoencoderKL", self.model)
+        x = torch.cat(latents).float() / model.config["scaling_factor"]
+        x = x + model.config["shift_factor"]
+        images = model.decode(x.to(self.loader.dtype), return_dict=False)[0]
+        return list((images.float() / 2 + 0.5).clamp(0, 1).split(1))

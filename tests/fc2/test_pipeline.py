@@ -35,7 +35,7 @@ def test_online_matches_materialized_updates(tmp_path: Path) -> None:
                 "pretrained_model_id": str(tmp_path / "flux"),
                 "dtype": "float32",
             }
-            entry["scheme"]["checkpoint"]["path"] = str(checkpoint)
+            entry["checkpoint"]["path"] = str(checkpoint)
 
         program = Runtime.model_validate(config)
         loss = Runtime.model_validate_json(program.model_dump_json()).run()
@@ -47,6 +47,6 @@ def test_online_matches_materialized_updates(tmp_path: Path) -> None:
     assert losses[0] == losses[1]
     assert snapshots[0]["step"] == snapshots[1]["step"] == 2
     cached, online = (snapshot["model"] for snapshot in snapshots)
-    assert cached["tune"] == online["tune"]
+    assert cached["variants"] == online["variants"]
     for key in ("parameters", "optimizer", "scheduler"):
         torch.testing.assert_close(cached[key], online[key], rtol=0, atol=0)

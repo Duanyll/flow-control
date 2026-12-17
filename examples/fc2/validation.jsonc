@@ -1,0 +1,39 @@
+{
+  "$schema": "../../schema/fc2.schema.json",
+  // Produce the two cached rows with preprocess.jsonc first.
+  "actors": {
+    "policy": {
+      "type": "flux1",
+      "variants": {
+        "default": {"type": "lora", "rank": 16, "alpha": 8},
+        "ema": {"type": "ema", "of": "default", "decay": 0.999}
+      },
+      "learn": {"optimizer": {"type": "adamw", "lr": 0.0005}}
+    },
+    "vae": "flux1_vae"
+  },
+  "initial": "fit",
+  "placements": {
+    "fit": {"policy": "train"},
+    "draw": {"policy": "sample", "vae": "default"}
+  },
+  "entry": {
+    "type": "steps",
+    "steps": 2,
+    "batch": 2,
+    "data": {"type": "cache", "path": "runs/fc2/cache"},
+    "dynamics": {"type": "sft", "dit": "policy"},
+    "validation": {
+      "every": 1,
+      "placement": "draw",
+      "data": {"type": "cache", "path": "runs/fc2/cache"},
+      "sampling": {
+        "dit": "policy",
+        "sampler": {"type": "grid", "steps": 20, "shift": "linear"}
+      },
+      "variants": ["default", "ema", "base"],
+      "decode": {"type": "flux1", "vae": "vae"},
+      "output": "runs/fc2/previews"
+    }
+  }
+}

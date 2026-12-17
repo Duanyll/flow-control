@@ -1,13 +1,15 @@
 """Numerical checks across FC2's cache reader, prediction, device batching and training."""
 
+import json
 from pathlib import Path
 from typing import Any
 
 import torch
+from torch.distributed.checkpoint.format_utils import dcp_to_torch_save
 
 from flow_control.data.writer import RandomCacheWriter, finalize_cache
 from flow_control.fc2.runtime import Runtime
-from flow_control.fc2.training import Train
+from flow_control.fc2.training import Steps
 
 from .test_models import write_tiny_flux
 
@@ -35,7 +37,7 @@ def _prepare(path: Path) -> None:
 def _run(
     path: Path, name: str, *, steps: int, micro_batch: int, resume: bool = False
 ) -> tuple[float, dict[str, Any]]:
-    checkpoint = path / f"{name}.pt"
+    checkpoint = path / name
     runtime = Runtime.model_validate(
         {
             "device": "cpu",
@@ -47,30 +49,42 @@ def _run(
                         "dtype": "float32",
                     },
                     "micro_batch_size": 3,
+                    "variants": {
+                        "default": {"type": "lora", "rank": 2},
+                        "ema": {
+                            "type": "ema",
+                            "of": "default",
+                            "decay": 0.9,
+                            "every": "epoch",
+                        },
+                    },
                     "learn": {
-                        "tune": {"rank": 2},
                         "lr_decay": 0.85,
                         "clip_grad_norm": 0,
                     },
                 }
             },
             "entry": {
-                "type": "train",
+                "type": "steps",
                 "data": {"type": "cache", "path": str(path / "cache")},
                 "dynamics": {"type": "sft", "dit": "policy"},
-                "scheme": {
-                    "steps": steps,
-                    "seed": 71,
-                    "batch": 3,
-                    "micro_batch": micro_batch,
-                    "concurrency": 1 if resume else 3,
-                    "checkpoint": {"path": str(checkpoint), "resume": resume},
-                },
+                "steps": steps,
+                "seed": 71,
+                "batch": 3,
+                "micro_batch": micro_batch,
+                "concurrency": 1 if resume else 3,
+                "checkpoint": {"path": str(checkpoint), "resume": resume},
             },
         }
     )
-    assert isinstance(runtime.entry, Train)
+    assert isinstance(runtime.entry, Steps)
     loss = runtime.run()
+    if checkpoint.is_dir():
+        latest = json.loads((checkpoint / "latest.json").read_text())
+        assert latest["step"] == steps
+        output = path / "collected.pt"
+        dcp_to_torch_save(checkpoint / latest["slot"], output)
+        return loss, torch.load(output, map_location="cpu", weights_only=True)
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
     assert saved["step"] == steps
     return loss, saved["model"]
@@ -79,8 +93,8 @@ def _run(
 def test_uneven_microbatches_preserve_the_update(tmp_path: Path) -> None:
     """A 2 + 1 split must not double the last row's weight by averaging two means."""
     _prepare(tmp_path)
-    full_loss, full = _run(tmp_path, "full", steps=1, micro_batch=3)
-    split_loss, split = _run(tmp_path, "split", steps=1, micro_batch=2)
+    full_loss, full = _run(tmp_path, "full.pt", steps=1, micro_batch=3)
+    split_loss, split = _run(tmp_path, "split.pt", steps=1, micro_batch=2)
     torch.testing.assert_close(full_loss, split_loss, rtol=1e-5, atol=1e-6)
     # AdamW's first update can hide a gradient scale error. Compare moments.
     torch.testing.assert_close(
@@ -91,10 +105,20 @@ def test_uneven_microbatches_preserve_the_update(tmp_path: Path) -> None:
 def test_restart_preserves_next_update_across_epoch(tmp_path: Path) -> None:
     """Resume before a short tail, then reshuffle. Prefetch must not move the cursor."""
     _prepare(tmp_path)
-    full_loss, full = _run(tmp_path, "full", steps=3, micro_batch=2)
-    _run(tmp_path, "continued", steps=1, micro_batch=2)
-    loss, continued = _run(tmp_path, "continued", steps=3, micro_batch=2, resume=True)
-    assert loss == full_loss
-    assert full["scheduler"] == continued["scheduler"]
-    for key in ("parameters", "optimizer"):
-        torch.testing.assert_close(full[key], continued[key], rtol=0, atol=0)
+    for suffix in (".pt", ".dcp"):
+        full_loss, full = _run(tmp_path, "full" + suffix, steps=3, micro_batch=2)
+        _run(tmp_path, "continued" + suffix, steps=1, micro_batch=2)
+        loss, continued = _run(
+            tmp_path, "continued" + suffix, steps=3, micro_batch=2, resume=True
+        )
+        assert loss == full_loss
+        assert full["scheduler"] == continued["scheduler"]
+        assert (
+            full["optimizer"]["param_groups"] == continued["optimizer"]["param_groups"]
+        )
+        torch.testing.assert_close(
+            full["parameters"], continued["parameters"], rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            full["optimizer"]["state"], continued["optimizer"]["state"], rtol=0, atol=0
+        )

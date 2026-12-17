@@ -3,6 +3,8 @@
 import asyncio
 import hashlib
 import math
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from functools import partial
 from typing import Literal
 
@@ -11,11 +13,19 @@ from pydantic import Field, NonNegativeFloat
 from torch import Tensor
 
 from flow_control.fc2.models import DiT
-from flow_control.fc2.runtime import ActorName, Config, Row, host, upload
+from flow_control.fc2.runtime import ActorName, Config, Row, current, host, upload
 from flow_control.fc2.samplers import Model, Prediction
 from flow_control.training.weighting import LossWeighting, UniformLossWeighting
 
-from .steps import Update
+
+@dataclass(frozen=True)
+class Update:
+    """The local share of one optimizer update, including empty microbatches."""
+
+    rows: AsyncIterator[list[Row]]
+    seed: int
+    epoch: int
+    loss_scale: float
 
 
 class LogitNormal(Config):
@@ -81,7 +91,7 @@ class SFT(Config):
     async def _loss_sum(self, model: DiT, rows: list[Row], batch: Update) -> Tensor:
         async def loss(row: Row) -> Tensor:
             point = self.point(row, model, batch)
-            predict = self.prediction.start(partial(model.velocity, "train"))
+            predict = self.prediction.start(partial(model.velocity, grad=True))
             velocity = await predict(point)
             target = point["noise"] - point["clean_latents"]
             return (velocity.float() - target).square().mean() * point["loss_weight"]
@@ -94,12 +104,21 @@ class SFT(Config):
 
     async def update(self, batch: Update) -> float:
         model = self.dit.get()
-        total = torch.zeros((), device=model.device, dtype=torch.float32)
+        world = current().world
+        zero = torch.zeros((), device=model.device, dtype=torch.float32)
+        total = zero
         async for rows in batch.rows:
-            loss = await self._loss_sum(model, rows, batch) * batch.loss_scale
+            loss = (
+                await self._loss_sum(model, rows, batch) * batch.loss_scale
+                if rows
+                else zero
+            )
             total = total + loss.detach()
+            # An empty rank must keep serving its peers' sharded forward calls
+            # before backward consumes the graphs from this microbatch.
+            await world.barrier()
             await model.backward(loss)
-        value = float(await host(total))
+        value = await world.mean(float(await host(total)))
         if not math.isfinite(value):
             raise FloatingPointError(
                 f"Non-finite train/loss {value} before optimizer step"
