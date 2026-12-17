@@ -38,6 +38,7 @@ def generate_schemas() -> dict[str, dict]:
     so plugins must be loaded before this.
     """
     from flow_control.data.pack import PackConfig
+    from flow_control.fc2 import Runtime, register_builtins
     from flow_control.scripts.preprocess import PreprocessConfig
     from flow_control.scripts.reward_server import RewardServerConfig
     from flow_control.serving.config import ServeConfig
@@ -53,6 +54,8 @@ def generate_schemas() -> dict[str, dict]:
     schemas["pack"] = TypeAdapter(PackConfig).json_schema()
     schemas["serve"] = TypeAdapter(ServeConfig).json_schema()
     schemas["reward-server"] = TypeAdapter(RewardServerConfig).json_schema()
+    register_builtins()
+    schemas["fc2"] = Runtime.model_json_schema()
     return {name: _inject_schema_field(schema) for name, schema in schemas.items()}
 
 

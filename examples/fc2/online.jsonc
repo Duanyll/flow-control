@@ -1,0 +1,55 @@
+{
+  "$schema": "../../schema/fc2.schema.json",
+  "actors": {
+    "t5": "t5",
+    "clip": "clip",
+    "vae": "flux1_vae",
+    "policy": {
+      "type": "flux1",
+      "learn": {
+        "tune": {
+          "type": "lora",
+          "rank": 16,
+          "alpha": 8
+        },
+        "optimizer": {
+          "type": "adamw",
+          "lr": 0.0005
+        }
+      }
+    }
+  },
+  "entry": {
+    "type": "train",
+    "dynamics": {
+      "type": "sft",
+      "dit": "policy",
+      "prediction": "model"
+    },
+    "scheme": {
+      "type": "steps",
+      "steps": 2,
+      "batch": 2,
+      "micro_batch": 1,
+      "checkpoint": {
+        "path": "runs/fc2/online.pt"
+      }
+    },
+    "data": {
+      "type": "map",
+      "source": {
+        "type": "plain_directory",
+        "path": "examples/fc2/images"
+      },
+      "transform": {
+        "task": "t2i",
+        "preset": {
+          "type": "flux1",
+          "preferred_resolutions": [
+            [256, 256]
+          ]
+        }
+      }
+    }
+  }
+}

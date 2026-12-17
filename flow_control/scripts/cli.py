@@ -10,6 +10,7 @@ from flow_control.utils.registry import load_plugins
 # the already-loaded dict. ``launch`` also takes a config file but is dispatched
 # specially (it re-spawns subprocesses that re-load the file), so it is not here.
 CONFIG_COMMAND_MODULES = {
+    "fc2": "flow_control.scripts.fc2",
     "preprocess": "flow_control.scripts.preprocess",
     "pack": "flow_control.scripts.pack",
     "seed": "flow_control.scripts.seed",

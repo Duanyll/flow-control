@@ -1,0 +1,31 @@
+{
+  "$schema": "../../schema/fc2.schema.json",
+  "actors": {
+    "t5": "t5",
+    "clip": "clip",
+    "vae": "flux1_vae"
+  },
+  "entry": {
+    "type": "preprocess",
+    "data": {
+      "type": "map",
+      "source": {
+        "type": "plain_directory",
+        "path": "examples/fc2/images"
+      },
+      "transform": {
+        "task": "t2i",
+        "preset": {
+          "type": "flux1",
+          "preferred_resolutions": [
+            [256, 256]
+          ]
+        }
+      }
+    },
+    "output": {
+      "type": "cache",
+      "path": "runs/fc2/cache"
+    }
+  }
+}
