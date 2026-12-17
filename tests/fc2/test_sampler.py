@@ -1,0 +1,49 @@
+"""Regressions at the boundaries between grid, transition and prediction."""
+
+import asyncio
+
+import torch
+from pydantic import TypeAdapter
+from torch import Tensor
+
+from flow_control.fc2.runtime import Row
+from flow_control.fc2.samplers import Cfg, Momentum, Sampler
+
+
+def test_current_condition_and_branch_history() -> None:
+    # FC1 derived/follow at 9414778 kept the other branch's first embedding.
+    # A replacement row should update the point, without losing momentum.
+    async def velocity(row: Row) -> Tensor:
+        return row["prompt_embeds"]
+
+    async def check() -> None:
+        row = Row(
+            prompt_embeds=torch.tensor(1.0),
+            negative={"prompt_embeds": torch.tensor(3.0)},
+            image_size=(16, 16),
+            noisy_latents=torch.zeros(1, 1, 1),
+        )
+        other = row | {"prompt_embeds": torch.tensor(2.0)}
+        predict = Cfg(scale=2, negative_condition="positive").start(velocity)
+        assert await predict(row) == 1
+        assert await predict(other) == 2
+        cfg = Cfg(scale=2, prediction=Momentum(alpha=1, beta=0.5))
+        a, b = cfg.start(velocity), cfg.start(velocity)
+        assert await a(row) == -1
+        assert await a(other) == 3
+        assert await b(other) == 1
+
+        codec = TypeAdapter(Sampler)
+        grid = codec.validate_python(
+            {
+                "type": "grid",
+                "steps": 2,
+                "transition": {"type": "euler", "prediction": 2.0},
+            }
+        )
+        rebuilt = codec.validate_json(codec.dump_json(grid))
+        assert "negative" in rebuilt.extra_inputs
+        assert (await rebuilt.start(velocity)(row)).item() == 1
+        assert row["noisy_latents"].item() == 0 and "sigma" not in row
+
+    asyncio.run(check())
