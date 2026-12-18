@@ -1,0 +1,36 @@
+# FC2 design decisions
+
+These are design constraints and tradeoffs. See [the runtime guide](runtime.md) for the implemented surface.
+
+## State has an owner
+
+A frozen Config describes behavior and can be rebuilt on another process. An Actor owns long-lived resources, including model weights, gradients, optimizers and queues. Each coroutine owns its working state. A sampler can keep history in a closure. A scheme can keep a pipeline of pending scores in local variables. Neither requires a new runtime abstraction. Treat mutable members of a frozen configuration as read-only too.
+
+Entry code chooses how to schedule work. Algorithms decide which data and policy versions they can consume. The runtime routes calls, runs device operations and changes residency at explicit boundaries. It has no notion of an epoch, a trajectory, a policy version or a prompt group.
+
+## Process membership and communication
+
+A deployment can include CPU callers, GPU workers and SPMD entries. An actor mesh is fixed for its lifetime. Placement can activate a subset of complete replicas. Changing a shard boundary would require moving weights and training state. A placement change alone cannot do that.
+
+Every shard member enters the selected device op exactly once, including passive members with empty inputs. The model aligns its internal forwards within the shard. With shard size one this coordination disappears. Replicas can run independently during inference. Replicated training still needs gradient synchronization.
+
+Keep independent collective sequences separate. Entry decisions, model collectives and background checkpoint writes can progress at different rates. An entry waiting at a rendezvous must leave its loop and device able to serve peers. Telemetry should be sent independently of training collectives.
+
+For variable training graphs the default is to finalize gradient reduction after backward. This trades communication overlap and possibly extra gradient memory for flexibility. For regular graphs, a user may assert a fixed count of differentiable forwards per backward and opt into overlapped reduction. Check the count locally, including padding and excluding recomputation. The caller still owes compatible parameter participation and reduction order. Measure full training separately from LoRA.
+
+## RPC is a call with a value boundary
+
+Only exported methods run remotely. Send a registered name, configuration and selected inputs. Keep autograd graphs local. A single call can run a whole sampling loop or enqueue an item on a stateful actor. The actor owns synchronization across awaits. Independent callers have no global ordering guarantee. A failed reply does not prove the operation had no effect. Avoid transparent retries of mutations.
+
+Prefer copies with clear ownership. The sender keeps the source valid through transmission. The recipient owns the result. Measure transmitted bytes before optimizing. For a large decoded image, first consider encoding or saving it beside the VAE. A future direct transfer into a destination buffer should make readiness and source reuse explicit. Distributed object references and global zero-copy are outside the initial design.
+
+## Checkpoints and reproducibility
+
+Actors expose restorable state and own the model-specific DCP conversion. Checkpoint storage owns staging, publication and recovery of a committed snapshot. Entry code chooses the progress it can meaningfully restore. Do not serialize live coroutines or wait for all work in the application to stop just to take a snapshot.
+
+- Steps can reconstruct a deterministic index order from a committed update.
+- Bulk can restart at a completed batch boundary.
+- Lookahead may discard speculative results and refill from the committed cursor. Recomputed samples may use newer weights.
+- A future asynchronous producer and trainer may restore only persistent trainer state. Arrival order can vary even when starting from the same seed.
+
+The snapshot must pair consistent actor state and progress in every scheme. A scheme also defines when a sampling call may observe a newer version of the weights. A broadcast notification alone cannot make a weight update atomic.
