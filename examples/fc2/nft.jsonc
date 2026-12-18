@@ -1,0 +1,49 @@
+{
+  "$schema": "../../schema/fc2.schema.json",
+  "actors": {
+    "t5": "t5",
+    "clip": "clip",
+    "vae": "flux1_vae",
+    "reward": "brightness",
+    "policy": {
+      "type": "flux1",
+      "micro_batch_size": 2,
+      "variants": {
+        "default": {"type": "lora", "rank": 16, "alpha": 8},
+        "old": {"type": "ema", "of": "default", "decay": 0.9, "every": "epoch"},
+        "ref": {"type": "alias", "of": "base"}
+      },
+      "learn": {"optimizer": {"type": "adamw", "lr": 0.0001}}
+    }
+  },
+  "initial": "fit",
+  "placements": {
+    "fit": {"policy": "train"},
+    "sample": {
+      "policy": "sample", "t5": "default", "clip": "default",
+      "vae": "default", "reward": "default"
+    }
+  },
+  "entry": {
+    "type": "bulk",
+    "placement": "sample",
+    "steps": 3,
+    "prompts": 1,
+    "candidates": 2,
+    "micro_batch": 2,
+    "data": {
+      "type": "inline",
+      "rows": [
+        {"prompt": "A red apple on a table", "image_size": [256, 256]},
+        {"prompt": "A blue boat on a lake", "image_size": [256, 256]}
+      ]
+    },
+    "processor": {"task": "t2i", "preset": "flux1"},
+    "reward": "reward",
+    "dynamics": {
+      "type": "nft", "dit": "policy",
+      "sampler": {"type": "grid", "steps": 8, "shift": "linear"}
+    },
+    "checkpoint": {"path": "runs/fc2/nft.pt"}
+  }
+}

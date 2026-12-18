@@ -1,8 +1,40 @@
-"""Supervised training with cached or on-demand row preparation."""
+"""Supervised and rollout training entries, objectives and update state."""
 
 from .checkpoint import Checkpoint
-from .sft import SFT, Update
+from .grpo import GrpoDynamics
+from .nft import NftDynamics
+from .rollout_base import (
+    BaseRolloutDynamics,
+    RolloutDynamics,
+    rollout_dynamics_registry,
+)
+from .rollouts import (
+    BaseRollouts,
+    BrightnessReward,
+    BulkRollouts,
+    ImageReward,
+    LookaheadRollouts,
+)
+from .sft import SFT
 from .steps import Steps
+from .update import Microbatch, Update
 from .validation import Validation
 
-__all__ = ["SFT", "Checkpoint", "Steps", "Update", "Validation"]
+__all__ = [
+    "GrpoDynamics",
+    "NftDynamics",
+    "BaseRolloutDynamics",
+    "RolloutDynamics",
+    "rollout_dynamics_registry",
+    "BaseRollouts",
+    "BulkRollouts",
+    "LookaheadRollouts",
+    "BrightnessReward",
+    "ImageReward",
+    "SFT",
+    "Checkpoint",
+    "Steps",
+    "Microbatch",
+    "Update",
+    "Validation",
+]

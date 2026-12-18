@@ -7,7 +7,7 @@
 | Chapter | Covers |
 |---|---|
 | **Overview** | |
-| [FC2](fc2/runtime.md) | Named actors, distributed coroutine execution, sharded FLUX.1 LoRA SFT and previews |
+| [FC2](fc2/runtime.md) | Named actors, sharded training, batch inference and [rollout schedules](fc2/rollouts.md) |
 | [repo-layout](overview/repo-layout.md) | Tracked vs gitignored trees; core vs `contrib/` vs `local/` |
 | [config-plugins](overview/config-plugins.md) | Config loading, `imports`, `Registry` / `RegistryUnion`, every registry |
 | [row](overview/row.md) | The row dict every stage shares: rules, reserved and runtime keys, shapes, precision |
