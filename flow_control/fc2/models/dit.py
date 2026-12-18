@@ -85,15 +85,26 @@ class DiT(LearnableMixin):
     ) -> Tensor:
         return await self._velocity((self.resolve(variant), grad), row)
 
+    async def padding_loss(self) -> Tensor:
+        """An empty replica still needs a gradient graph for its reduction."""
+        output = await self._velocity((self.resolve("default"), True), None)
+        return output[:0].sum()
+
     @op.batch(limit="micro_batch_size", sharded=True)
-    def _velocity(self, key: tuple[str, bool], rows: list[Row]) -> list[Tensor]:
+    def _velocity(self, key: tuple[str, bool], rows: list[Row | None]) -> list[Tensor]:
         variant, grad = key
         if grad and self._optimizer is None:
             raise RuntimeError(f"Actor {self.name!r} is not ready to train")
         if self.model.training != grad:
             self.model.train(grad)
         with self.use_variant(variant), torch.set_grad_enabled(grad):
-            return self.forward_batch(rows)
+            return self.forward_batch(
+                [self._padding() if row is None else row for row in rows]
+            )
+
+    @abstractmethod
+    def _padding(self) -> Row:
+        """A minimal valid row for an otherwise idle shard member."""
 
     @abstractmethod
     def forward_batch(self, rows: list[Row]) -> list[Tensor]:
@@ -117,10 +128,6 @@ class DenseDiT(DiT):
     @abstractmethod
     def _layout(self, row: Row) -> tuple:
         """Two rows can share a forward when these keys match."""
-
-    @abstractmethod
-    def _padding(self) -> Row:
-        """A minimal valid row for an otherwise idle shard member."""
 
     @abstractmethod
     def _predict(self, rows: list[Row], x: Tensor, sigma: Tensor) -> Tensor:

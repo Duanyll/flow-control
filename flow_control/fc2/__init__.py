@@ -14,6 +14,7 @@ def register_builtins() -> None:
         "data",
         "inference",
         "rewards",
+        "rollouts",
         "training",
     ):
         import_module(f"{__name__}.{module}")

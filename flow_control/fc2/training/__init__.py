@@ -1,7 +1,5 @@
 """Supervised and rollout training entries, objectives and update state."""
 
-from flow_control.fc2.rewards import BrightnessReward, ImageReward
-
 from .checkpoint import Checkpoint
 from .grpo import GrpoDynamics
 from .nft import NftDynamics
@@ -25,8 +23,6 @@ __all__ = [
     "BaseRollouts",
     "BulkRollouts",
     "LookaheadRollouts",
-    "BrightnessReward",
-    "ImageReward",
     "SFT",
     "Checkpoint",
     "Steps",

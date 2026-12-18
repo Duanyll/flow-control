@@ -1,0 +1,59 @@
+"""One program owns one prompt's experiment, including auxiliary samples."""
+
+import hashlib
+from abc import ABC, abstractmethod
+from typing import Annotated, Protocol
+
+from pydantic import SerializeAsAny
+
+from flow_control.fc2.processors import BaseProcessor
+from flow_control.fc2.runtime import Config, Row
+from flow_control.fc2.samplers import GridSampler, Sampler
+from flow_control.utils.registry import Registry, RegistryUnion
+
+from .advantage import AdvantageEstimator, Advantages, PerPromptAdvantage, RewardBatch
+
+
+def rollout_seed(seed: int, *parts: object) -> int:
+    """Stable per-prompt and per-member randomness independent of task order."""
+    identity = ":".join(map(str, (seed, *parts))).encode()
+    return int.from_bytes(hashlib.sha256(identity).digest()[:8], "little")
+
+
+class SampleOne(Protocol):
+    async def __call__(
+        self, row: Row, *, seed: int, sampler: Sampler, variant: str | None = None
+    ) -> Row:
+        """Initialize noise and collect the endpoint or a replayable trajectory."""
+        ...
+
+
+class BaseRolloutProgram[G](Config, ABC):
+    sampler: Sampler = GridSampler()
+    advantage: AdvantageEstimator = PerPromptAdvantage()
+
+    @property
+    def weights(self) -> tuple[float, ...]:
+        """One weight per reward component in the returned rows."""
+        return (1.0,)
+
+    @abstractmethod
+    async def sample(self, prompt: Row, *, seed: int, sample_one: SampleOne) -> G:
+        """Perform work which should see the sampling version of the policy."""
+
+    @abstractmethod
+    async def finish(self, group: G, *, processor: BaseProcessor) -> list[Row]:
+        """Return training rows with reward columns. Lookahead may overlap this work with training."""
+
+    @property
+    def advantage_fields(self) -> tuple[str, ...]:
+        return self.advantage.fields
+
+    def advantages(self, batch: RewardBatch) -> Advantages:
+        return self.advantage(batch)
+
+
+rollout_registry = Registry("fc2.rollout", base=BaseRolloutProgram)
+RolloutProgram = SerializeAsAny[
+    Annotated[BaseRolloutProgram, RegistryUnion(rollout_registry, "type")]
+]

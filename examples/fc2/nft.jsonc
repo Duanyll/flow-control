@@ -29,7 +29,6 @@
     "placement": "sample",
     "steps": 3,
     "prompts": 1,
-    "candidates": 2,
     "micro_batch": 2,
     "data": {
       "type": "inline",
@@ -39,11 +38,13 @@
       ]
     },
     "processor": {"task": "t2i", "preset": "flux1"},
-    "reward": "reward",
-    "dynamics": {
-      "type": "nft", "dit": "policy",
+    "rollout": {
+      "type": "pointwise", "candidates": 2,
+      "reward": "reward",
+      "advantage": {"type": "gdpo"},
       "sampler": {"type": "grid", "steps": 8, "shift": "linear"}
     },
+    "dynamics": {"type": "nft", "dit": "policy"},
     "checkpoint": {"path": "runs/fc2/nft.pt"}
   }
 }

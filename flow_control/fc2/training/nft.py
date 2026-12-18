@@ -8,11 +8,12 @@ from pydantic import NonNegativeFloat, PositiveFloat
 from torch import Tensor
 
 from flow_control.fc2.models import DiT, Sampling
+from flow_control.fc2.rollouts import rollout_seed
 from flow_control.fc2.runtime import Row, upload
-from flow_control.fc2.samplers import GridSampler, Sampler
+from flow_control.fc2.samplers import Sampler
 
-from .rollout_base import BaseRolloutDynamics, rollout_dynamics_registry, rollout_seed
-from .update import Update, optimize
+from .rollout_base import BaseRolloutDynamics, rollout_dynamics_registry
+from .update import Update, optimize, weighted_sum
 from .weighting import LogitNormalTimestep
 
 
@@ -21,7 +22,6 @@ class NftDynamics(BaseRolloutDynamics):
     """Blend positive and negative reconstruction losses by prompt-relative advantage."""
 
     type: Literal["nft"] = "nft"
-    sampler: Sampler = GridSampler()
     timestep: LogitNormalTimestep = LogitNormalTimestep()
     old: str = "old"
     ref: str = "ref"
@@ -36,8 +36,10 @@ class NftDynamics(BaseRolloutDynamics):
         if self.kl_beta:
             policy.resolve(self.ref)
 
-    async def sample(self, row: Row, seed: int) -> Row:
-        sample = Sampling(dit=self.dit, sampler=self.sampler, variant=self.old)
+    async def sample(
+        self, row: Row, seed: int, sampler: Sampler, variant: str | None
+    ) -> Row:
+        sample = Sampling(dit=self.dit, sampler=sampler, variant=variant or self.old)
         sde_seed = rollout_seed(seed, 0, row["key"], "sde")
         endpoint = await sample(row | {"sampling_seed": sde_seed})
         return row.without("noisy_latents") | {"clean_latents": endpoint["latents"]}
@@ -109,6 +111,6 @@ class NftDynamics(BaseRolloutDynamics):
         async def loss_sum(rows: list[Row]) -> Tensor:
             async with asyncio.TaskGroup() as tasks:
                 losses = [tasks.create_task(loss(row)) for row in rows]
-            return torch.stack([job.result() for job in losses]).sum()
+            return weighted_sum(rows, [job.result() for job in losses])
 
         return await optimize(model, batch, loss_sum)

@@ -99,6 +99,10 @@ async def saves(
 
 def _check_plan(path: Path, state: dict[str, Any], expected: dict[str, Any]) -> None:
     for key, value in expected.items():
+        if key not in state:
+            raise ValueError(
+                f"Cannot resume {path}: missing {key!r} in checkpoint plan"
+            )
         if state[key] != value:
             raise ValueError(
                 f"Cannot resume {path}: {key} changed from {state[key]} to {value}"

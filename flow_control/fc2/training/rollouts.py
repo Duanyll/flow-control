@@ -3,17 +3,14 @@
 import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Mapping
-from typing import Annotated, Literal
+from typing import Any, Literal
 
-import torch
-import torch.distributed as dist
-from pydantic import Field, PositiveInt
-from torch import Tensor
+from pydantic import PositiveInt
 
 from flow_control.fc2.data import Reader, Source
 from flow_control.fc2.models import DiT
 from flow_control.fc2.processors import Processor
-from flow_control.fc2.rewards import Scorer
+from flow_control.fc2.rollouts import RolloutProgram, rollout_seed
 from flow_control.fc2.runtime import (
     Actor,
     Entry,
@@ -22,42 +19,28 @@ from flow_control.fc2.runtime import (
     entry_registry,
     for_each,
 )
+from flow_control.fc2.samplers import Sampler
 from flow_control.utils.logging import get_logger
 
 from .checkpoint import Checkpoint, saves
-from .rollout_base import RolloutDynamics, rollout_seed
+from .ranking import rank_rows
+from .rollout_base import RolloutDynamics
 from .update import Microbatch, Update
 
 logger = get_logger(__name__)
-
-
-def _advantages(scores: Tensor) -> Tensor:
-    """One reward per candidate. Normalize within each prompt, then over the batch."""
-
-    def normalize(x: Tensor) -> Tensor:
-        return (x - x.mean(-1, keepdim=True)) / (
-            x.std(-1, correction=0, keepdim=True) + 1e-4
-        )
-
-    return normalize(normalize(scores).flatten())
 
 
 class BaseRollouts(Entry, ABC):
     data: Source
     processor: Processor
     dynamics: RolloutDynamics
-    reward: Scorer
+    rollout: RolloutProgram
     steps: PositiveInt
     prompts: PositiveInt = 1
-    candidates: Annotated[int, Field(ge=2)] = 2
     micro_batch: PositiveInt = 1
     concurrency: PositiveInt = 4
     seed: int = 0
     checkpoint: Checkpoint | None = None
-
-    @property
-    def batch(self) -> int:
-        return self.prompts * self.candidates
 
     def validate_actors(self, actors: Mapping[str, Actor]) -> None:
         self.dynamics.validate_policy(self.dynamics.dit.resolve(actors))
@@ -68,92 +51,72 @@ class BaseRollouts(Entry, ABC):
     ) -> AsyncIterator[list[Row]]:
         """Yield locally scored candidates in optimizer order."""
 
-    async def sample(self, reader: Reader, step: int, version: int) -> list[Row]:
+    async def sample(self, reader: Reader, step: int, version: int) -> dict[int, Any]:
         entries = current().world.entries
-        slots = range(entries.rank, self.batch, entries.size)
-        group = self.dynamics.dit.get().shard_group
-        if not slots and (group is None or group.rank() == 0):
-            # Preserve the algorithm's replay inputs for a completely empty replica.
-            slots = range(1)
-        prepared: dict[int, Row] = {}
-        candidates: dict[int, Row] = {}
+        groups: dict[int, Any] = {}
 
-        async def prepare(prompt: int) -> None:
-            index = (step * self.prompts + prompt) % len(reader)
-            prepared[prompt] = await reader.get(index)
+        async def generate(prompt_id: int) -> None:
+            index = (step * self.prompts + prompt_id) % len(reader)
+            prompt = await reader.get(index)
+            key = prompt["key"]
+            group_seed = rollout_seed(self.seed, step, prompt_id, key)
 
-        async def generate(slot: int) -> None:
-            row = prepared[slot // self.candidates]
-            key = f"{row['key']}:{slot}"
-            seed = rollout_seed(self.seed, step, key, "sample")
-            request = self.processor.initialize_latents(row, seed)
-            candidate = request | {
-                "prompt_key": row["key"],
-                "key": key,
-                "policy_version": version,
-            }
-            candidates[slot] = await self.dynamics.sample(candidate, seed)
+            async def sample_one(
+                row: Row, *, seed: int, sampler: Sampler, variant: str | None = None
+            ) -> Row:
+                candidate = self.processor.initialize_latents(row, seed) | {
+                    "prompt_key": key,
+                    "key": f"{key}:{prompt_id}:{seed}",
+                    "sample_seed": seed,
+                    "policy_version": version,
+                }
+                return await self.dynamics.sample(candidate, seed, sampler, variant)
 
-        # Reuse each prompt's encodings across its local candidates.
-        prompts = dict.fromkeys(slot // self.candidates for slot in slots)
-        await for_each(prepare, prompts, limit=self.concurrency)
+            groups[prompt_id] = await self.rollout.sample(
+                prompt, seed=group_seed, sample_one=sample_one
+            )
+
+        slots = range(entries.rank, self.prompts, entries.size)
         await for_each(generate, slots, limit=self.concurrency)
-        return [candidates[slot] for slot in slots]
+        return groups
 
-    async def score(self, rows: list[Row]) -> list[Row]:
-        if current().world.entries.rank >= self.batch:
-            return rows  # Padding only. Skip the decoder and external reward calls.
+    async def finish(self, groups: dict[int, Any]) -> list[Row]:
+        results: dict[int, list[Row]] = {}
 
-        async def evaluate(i: int) -> None:
-            row = rows[i]
-            image = await self.processor.decode_output(row["clean_latents"], row)
-            value = await self.reward.score(row | {"clean_image": image})
-            rows[i] = row | {"reward": value}
+        async def finish_one(i: int) -> None:
+            results[i] = await self.rollout.finish(
+                groups.pop(i), processor=self.processor
+            )
 
-        await for_each(evaluate, range(len(rows)), limit=self.concurrency)
-        return rows
+        await for_each(finish_one, sorted(groups), limit=self.concurrency)
+        return [row | {"prompt_id": i} for i in sorted(results) for row in results[i]]
 
     async def update(self, rows: list[Row], step: int) -> float:
         entries = current().world.entries
-        # Interleave candidates from the same prompt across ranks. Only this
-        # foreground task issues collectives, even with scoring in flight.
-        scores = torch.zeros(self.batch)
-        local = scores[entries.rank :: entries.size]
-        for i in range(len(local)):
-            local[i] = rows[i]["reward"]
-        if entries.size > 1:
-            await asyncio.to_thread(
-                lambda: dist.all_reduce(scores, group=entries.control_group)
-            )
-        advantages = _advantages(scores.unflatten(0, (self.prompts, self.candidates)))
-        ranked = [
-            row | {"advantage": float(adv)}
-            for row, adv in zip(
-                rows, advantages[entries.rank :: entries.size], strict=False
-            )
-        ]
+        ranked, counts, batch = await rank_rows(self.rollout, rows)
+        total = len(batch.rewards)
         if entries.rank == 0:
             logger.info(
-                "batch %d  sampled at update %d  reward %.6g",
+                "batch %d  rows %d  trained %d  reward %.6g",
                 step,
-                rows[0]["policy_version"],
-                float(scores.mean()),
+                total,
+                sum(counts),
+                float(batch.combined.mean()),
             )
-        width = self.micro_batch * entries.size
-        rounds = (self.batch + width - 1) // width
+        rounds = max(1, (max(counts) + self.micro_batch - 1) // self.micro_batch)
 
         async def microbatches() -> AsyncIterator[Microbatch]:
             group = self.dynamics.dit.get().shard_group
+            shard = group.size() if group is not None else 1
+            leader = entries.rank // shard * shard
+            replica_rows = max(counts[leader : leader + shard])
             for start in range(0, rounds * self.micro_batch, self.micro_batch):
                 chunk = ranked[start : start + self.micro_batch]
-                if not chunk and (group is None or group.rank() == 0):
-                    yield Microbatch([rows[0] | {"advantage": 0.0}], padding=True)
-                else:
-                    yield Microbatch(chunk)
+                # One graph per empty replica. Other shards join passively.
+                padding = entries.rank == leader and start >= replica_rows
+                yield Microbatch(chunk, padding=padding)
 
-        update = Update(
-            microbatches(), self.seed, step, entries.size / self.batch, rounds
-        )
+        update = Update(microbatches(), self.seed, step, entries.size / total, rounds)
         return await self.dynamics.update(update)
 
     async def main(self) -> float | None:
@@ -173,7 +136,7 @@ class BaseRollouts(Entry, ABC):
         plan = dict(
             size=len(reader),
             prompts=self.prompts,
-            candidates=self.candidates,
+            rollout=rollout_seed(0, self.rollout.model_dump_json()),
             seed=self.seed,
         )
         checkpoint = self.checkpoint
@@ -207,13 +170,13 @@ class BulkRollouts(BaseRollouts):
     ) -> AsyncIterator[list[Row]]:
         for step in range(start, self.steps):
             async with current().placement(self.placement):
-                rows = await self.score(await self.sample(reader, step, step))
+                rows = await self.finish(await self.sample(reader, step, step))
             yield rows
 
 
 @entry_registry.register("lookahead")
 class LookaheadRollouts(BaseRollouts):
-    """Fixed placement. Only scoring may overlap the optimizer update."""
+    """Fixed placement. Only finish may overlap the optimizer update."""
 
     type: Literal["lookahead"] = "lookahead"
 
@@ -225,10 +188,10 @@ class LookaheadRollouts(BaseRollouts):
             # All updates to the shared policy must finish before sampling.
             await current().world.entries.barrier()
             version = start if pending is None else step - 1
-            rows = await self.sample(reader, step, version)
-            scoring = tasks.create_task(self.score(rows))
+            groups = await self.sample(reader, step, version)
+            scoring = tasks.create_task(self.finish(groups))
             if pending is not None:
-                # The score reduction in update also ensures that all entries
+                # The reward gather in update also ensures that all entries
                 # have finished reading the policy for the next batch.
                 yield await pending
             pending = scoring

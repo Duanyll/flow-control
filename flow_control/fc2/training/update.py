@@ -28,6 +28,16 @@ class Update:
     rounds: int
 
 
+def weighted_sum(rows: list[Row], losses: list[Tensor]) -> Tensor:
+    """Scale the entire loss, including any trust region term."""
+    return torch.stack(
+        [
+            loss * row.get("loss_weight", 1.0)
+            for row, loss in zip(rows, losses, strict=True)
+        ]
+    ).sum()
+
+
 async def optimize(
     model: DiT, batch: Update, loss_sum: Callable[[list[Row]], Awaitable[Tensor]]
 ) -> float:
@@ -38,7 +48,9 @@ async def optimize(
     async for micro in batch.rows:
         remaining -= 1
         loss = zero
-        if micro.rows:
+        if micro.padding and not micro.rows:
+            loss = await model.padding_loss()
+        elif micro.rows:
             loss = await loss_sum(micro.rows)
             # An empty replica runs one real row to populate its backward graph.
             # Keep a zero contribution even if the placeholder loss is NaN.

@@ -1,6 +1,5 @@
 """The policy supplies sampling and updates. The entry chooses their schedule."""
 
-import hashlib
 from abc import ABC, abstractmethod
 from typing import Annotated
 
@@ -8,15 +7,10 @@ from pydantic import SerializeAsAny
 
 from flow_control.fc2.models import DiT
 from flow_control.fc2.runtime import ActorName, Config, Row
+from flow_control.fc2.samplers import Sampler
 from flow_control.utils.registry import Registry, RegistryUnion
 
 from .update import Update
-
-
-def rollout_seed(seed: int, step: int, key: str, purpose: str) -> int:
-    """Replaying a prompt batch uses the same noise for each candidate."""
-    identity = f"{seed}:{step}:{purpose}:{key}".encode()
-    return int.from_bytes(hashlib.sha256(identity).digest()[:8], "little")
 
 
 class BaseRolloutDynamics(Config, ABC):
@@ -29,7 +23,9 @@ class BaseRolloutDynamics(Config, ABC):
             )
 
     @abstractmethod
-    async def sample(self, row: Row, seed: int) -> Row:
+    async def sample(
+        self, row: Row, seed: int, sampler: Sampler, variant: str | None
+    ) -> Row:
         """Add clean_latents and any replay fields to a prepared candidate.
 
         row includes noisy_latents, key (unique within the batch), prompt_key
