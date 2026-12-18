@@ -7,7 +7,15 @@ def register_builtins() -> None:
     """Load application extensions outside the device and runtime packages."""
     from importlib import import_module
 
-    for module in ("models", "processors", "data", "inference", "training"):
+    for module in (
+        "models",
+        "llm",
+        "processors",
+        "data",
+        "inference",
+        "rewards",
+        "training",
+    ):
         import_module(f"{__name__}.{module}")
     Runtime.model_rebuild(force=True)
 

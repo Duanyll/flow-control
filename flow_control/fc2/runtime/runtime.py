@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import AsyncGenerator, Generator
-from contextlib import ExitStack, asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from typing import Any, Literal, Self
 
 import torch
@@ -50,6 +50,7 @@ class Runtime(Config):
     entry_ranks: Ranks | None = None
     cpu_ranks: Ranks = ()
 
+    _resources: AsyncExitStack = PrivateAttr()
     _world: World = PrivateAttr()
     _peers: Peers = PrivateAttr()
     _shard: Shard = PrivateAttr()
@@ -126,11 +127,16 @@ class Runtime(Config):
             raise RuntimeError("The runtime is not running")
         return self._queue
 
+    @property
+    def resources(self) -> AsyncExitStack:
+        """Per-run cleanup for resources owned by this rank's asyncio loop."""
+        return self._resources
+
     @contextmanager
-    def call(self, actor: Actor) -> Generator[None]:
+    def call(self, actor: Actor, *, local: bool = True) -> Generator[None]:
         if (
             self._switching
-            or actor.name not in self._ready
+            or actor.name not in (self._ready if local else self._targets)
             or self.actors.get(actor.name) is not actor
         ):
             raise RuntimeError(f"Actor {actor.name!r} is not ready on this runtime")
@@ -298,6 +304,17 @@ class Runtime(Config):
                 stack.callback(setattr, actor, "_device", None)
                 stack.callback(actor.close)
 
+    async def _serve(self) -> Any:
+        async with AsyncExitStack() as self._resources:
+            try:
+                return await self.peers.serve()
+            finally:
+                # Child tasks can still use rank-local resources in their finalizers.
+                leftover = asyncio.all_tasks() - {asyncio.current_task()}
+                for task in leftover:
+                    task.cancel()
+                await asyncio.gather(*leftover, return_exceptions=True)
+
     def run(self) -> Any:
         """Run once on this thread. Entry.main and its children share one asyncio loop."""
         if self._queue is not None:
@@ -334,8 +351,8 @@ class Runtime(Config):
             try:
                 self._apply(self.initial)
                 if self._queue is None:
-                    return asyncio.run(self.peers.serve())
-                return self.queue.run(self.peers.serve())
+                    return asyncio.run(self._serve())
+                return self.queue.run(self._serve())
             finally:
                 self._close()
         finally:

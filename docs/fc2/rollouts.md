@@ -7,7 +7,7 @@ uv run flow-control fc2 examples/fc2/nft.jsonc
 uv run flow-control fc2 examples/fc2/grpo.jsonc
 ```
 
-The examples maximize mean pixel brightness to exercise the complete training path. Replace `BrightnessReward` with an `ImageReward` actor for a task-specific objective. Its `score` coroutine receives one decoded image in BCHW format in [0, 1] and returns a scalar tensor. Export the coroutine with `@rpc` when placing the actor on another rank.
+The examples maximize mean pixel brightness. A string `reward` names an `ImageReward` actor. Its `score` coroutine accepts one decoded BCHW image in [0, 1] and returns a scalar tensor. A scorer configuration can instead read fields such as the prompt alongside `clean_image`. See [LLM clients and rewards](llm.md) for a vision example.
 
 ## Batch and update
 

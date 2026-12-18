@@ -268,6 +268,7 @@ FLUX.1 consumes packed `[1, tokens, 64]` latents, pixel `image_size`, `prompt_em
 | Registration | Responsibility |
 |---|---|
 | `actor_registry`, `entry_registry` | Resource lifecycle on `Actor` and application control in `Entry.main` |
+| `scorer_registry`, `judge_registry` | [Scoring and pairwise preference programs](llm.md) that can share actor resources |
 | `rollout_dynamics_registry` | Policy-specific sampling and update functions used by both rollout schedules |
 | `source_registry` | `BaseSource.open` yields a sized `Reader` with async indexed access |
 | `task_registry`, `preset_registry` | `BaseProcessor` defines training preparation, inference preparation, latent initialization and decoding. `BasePreset` supplies the operations specific to a weight release |

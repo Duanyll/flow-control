@@ -248,10 +248,6 @@ class DeviceQueue:
             return await main
         finally:  # what asyncio.run does on the way out
             loop = asyncio.get_running_loop()
-            leftover = asyncio.all_tasks() - {asyncio.current_task()}
-            for task in leftover:
-                task.cancel()
-            await asyncio.gather(*leftover, return_exceptions=True)
             await loop.shutdown_asyncgens()
             await loop.shutdown_default_executor()
 

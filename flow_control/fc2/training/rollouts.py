@@ -13,18 +13,14 @@ from torch import Tensor
 from flow_control.fc2.data import Reader, Source
 from flow_control.fc2.models import DiT
 from flow_control.fc2.processors import Processor
+from flow_control.fc2.rewards import Scorer
 from flow_control.fc2.runtime import (
     Actor,
-    ActorName,
     Entry,
     Row,
-    actor_registry,
     current,
     entry_registry,
     for_each,
-    host,
-    op,
-    rpc,
 )
 from flow_control.utils.logging import get_logger
 
@@ -33,27 +29,6 @@ from .rollout_base import RolloutDynamics, rollout_seed
 from .update import Microbatch, Update
 
 logger = get_logger(__name__)
-
-
-class ImageReward(Actor, ABC):
-    @abstractmethod
-    async def score(self, image: Tensor) -> Tensor:
-        """Return a scalar for a decoded BCHW image in [0, 1]."""
-
-
-@actor_registry.register("brightness")
-class BrightnessReward(ImageReward):
-    """A simple image reward for exercising the full rollout path."""
-
-    type: Literal["brightness"] = "brightness"
-
-    @rpc
-    async def score(self, image: Tensor) -> Tensor:
-        return await self._score(image)
-
-    @op
-    def _score(self, image: Tensor) -> Tensor:
-        return image.float().mean()
 
 
 def _advantages(scores: Tensor) -> Tensor:
@@ -71,7 +46,7 @@ class BaseRollouts(Entry, ABC):
     data: Source
     processor: Processor
     dynamics: RolloutDynamics
-    reward: ActorName[ImageReward]
+    reward: Scorer
     steps: PositiveInt
     prompts: PositiveInt = 1
     candidates: Annotated[int, Field(ge=2)] = 2
@@ -126,13 +101,14 @@ class BaseRollouts(Entry, ABC):
         return [candidates[slot] for slot in slots]
 
     async def score(self, rows: list[Row]) -> list[Row]:
-        reward = self.reward.get()
+        if current().world.entries.rank >= self.batch:
+            return rows  # Padding only. Skip the decoder and external reward calls.
 
         async def evaluate(i: int) -> None:
             row = rows[i]
             image = await self.processor.decode_output(row["clean_latents"], row)
-            value = await reward.score(image)
-            rows[i] = row | {"reward": float(await host(value))}
+            value = await self.reward.score(row | {"clean_image": image})
+            rows[i] = row | {"reward": value}
 
         await for_each(evaluate, range(len(rows)), limit=self.concurrency)
         return rows
