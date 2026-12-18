@@ -1,21 +1,23 @@
-"""Prepared rows have the same interface on either side of materialization."""
+"""Data sources return immutable rows. Preparation runs on the caller's event loop."""
 
 import asyncio
+from abc import ABC, abstractmethod
 from base64 import urlsafe_b64encode
 from collections.abc import AsyncGenerator, Callable, Coroutine
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
-from typing import Annotated, Any, Literal
+from pathlib import Path
+from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import SerializeAsAny
+import torch
+from PIL import Image
+from pydantic import Field, JsonValue, SerializeAsAny
 
-from flow_control.data import LmdbStore, PackedStore, open_cache
-from flow_control.data.rows import KEY_PATTERN
-from flow_control.data.sources.plain_directory import PlainDirectorySource
-from flow_control.fc2.processors import Processor
 from flow_control.fc2.runtime import Config, Row
 from flow_control.utils.registry import Registry, RegistryUnion
+from flow_control.utils.tensor import pil_to_tensor
+
+from .cache import KEY_PATTERN, open_cache
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,14 +28,39 @@ class Reader:
     def __len__(self) -> int:
         return self.size
 
+    def map(self, prepare: Callable[[Row], Coroutine[Any, Any, Row]]) -> "Reader":
+        async def get(index: int) -> Row:
+            return await prepare(await self.get(index))
 
-class BaseData(Config):
-    def open(self) -> AbstractAsyncContextManager[Reader]:
-        raise NotImplementedError
+        return Reader(self.size, get)
 
 
-data_registry = Registry("fc2.data", base=BaseData)
-Data = SerializeAsAny[Annotated[BaseData, RegistryUnion(data_registry, "type")]]
+class BaseSource(Config, ABC):
+    """A prepared source already supplies model inputs, e.g. an offline cache."""
+
+    prepared: ClassVar[bool] = False
+
+    @abstractmethod
+    def open(self) -> AbstractAsyncContextManager[Reader]: ...
+
+
+source_registry = Registry("fc2.source", base=BaseSource)
+Source = SerializeAsAny[Annotated[BaseSource, RegistryUnion(source_registry, "type")]]
+
+
+@source_registry.register("inline")
+class InlineSource(BaseSource):
+    """JSON rows, keyed by position unless the caller supplies a stable key."""
+
+    type: Literal["inline"] = "inline"
+    rows: tuple[dict[str, JsonValue], ...] = Field(min_length=1)
+
+    @asynccontextmanager
+    async def open(self) -> AsyncGenerator[Reader]:
+        async def get(index: int) -> Row:
+            return Row({"key": str(index), **self.rows[index]})
+
+        yield Reader(len(self.rows), get)
 
 
 def _image_key(name: str) -> str:
@@ -50,62 +77,60 @@ def _image_key(name: str) -> str:
     return key
 
 
-class Images(Config):
+@source_registry.register("plain_directory")
+class PlainDirectorySource(BaseSource):
     """An image and a same-stem caption file, keyed by image filename."""
 
     type: Literal["plain_directory"] = "plain_directory"
-    path: str
+    path: Path
     is_rgba: bool | None = None
 
-    def open(self) -> PlainDirectorySource:
-        source = PlainDirectorySource(self.path, self.is_rgba)
-        # finalize_cache sorts by key. Give online training the same order.
-        source.image_files.sort(key=_image_key)
-        return source
+    def _files(self) -> list[tuple[str, Path]]:
+        # Match the key order published by the cache writer.
+        return sorted(
+            (_image_key(path.name), path)
+            for path in self.path.iterdir()
+            if path.suffix.lower() in {".jpg", ".jpeg", ".png"} and path.is_file()
+        )
 
-
-@data_registry.register("map")
-class MapRows(BaseData):
-    type: Literal["map"] = "map"
-    source: Images
-    transform: Processor
+    def _read(self, key: str, path: Path) -> Row:
+        with Image.open(path) as image:
+            pixels = (
+                image
+                if self.is_rgba is None
+                else image.convert("RGBA" if self.is_rgba else "RGB")
+            )
+            clean = pil_to_tensor(pixels).to(torch.bfloat16)
+        caption = path.with_suffix(".txt")
+        prompt = (
+            caption.read_text(encoding="utf-8").strip() if caption.is_file() else None
+        )
+        return Row(key=key, clean_image=clean, prompt=prompt)
 
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[Reader]:
-        source = await asyncio.to_thread(self.source.open)
+        files = await asyncio.to_thread(self._files)
 
         async def get(index: int) -> Row:
-            item = await asyncio.to_thread(source.__getitem__, index)
-            item["key"] = _image_key(item["key"])
-            return await self.transform(Row(item))
+            return await asyncio.to_thread(self._read, *files[index])
 
-        yield Reader(len(source), get)
+        yield Reader(len(files), get)
 
 
-@data_registry.register("cache")
-class Cache(BaseData):
+@source_registry.register("cache")
+class CacheSource(BaseSource):
     type: Literal["cache"] = "cache"
-    path: str
+    path: Path
+    prepared = True
 
     @asynccontextmanager
     async def open(self) -> AsyncGenerator[Reader]:
         store = await asyncio.to_thread(open_cache, self.path)
-        # Directory reads are independent. The FC1 packed reader seeks on shared
-        # file handles, and the LMDB reader lazily opens one environment.
-        pool = (
-            ThreadPoolExecutor(max_workers=1)
-            if isinstance(store, PackedStore | LmdbStore)
-            else None
-        )
-        loop = asyncio.get_running_loop()
 
         async def get(index: int) -> Row:
-            return Row(await loop.run_in_executor(pool, store.get, index))
+            return Row(await asyncio.to_thread(store.get, index))
 
         try:
             yield Reader(len(store), get)
         finally:
-            if pool is not None:
-                await asyncio.to_thread(pool.shutdown, cancel_futures=True)
-            if isinstance(store, PackedStore | LmdbStore):
-                await asyncio.to_thread(store.close)
+            await asyncio.to_thread(store.close)

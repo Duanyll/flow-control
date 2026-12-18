@@ -1,15 +1,23 @@
-"""Train from a prepared row program or its materialized cache."""
+"""Asynchronous row sources and offline materialization."""
 
 from .preprocess import Preprocess
-from .readers import BaseData, Cache, Data, Images, MapRows, Reader, data_registry
+from .readers import (
+    BaseSource,
+    CacheSource,
+    InlineSource,
+    PlainDirectorySource,
+    Reader,
+    Source,
+    source_registry,
+)
 
 __all__ = [
-    "BaseData",
-    "Cache",
-    "Data",
-    "Images",
-    "MapRows",
+    "BaseSource",
+    "CacheSource",
+    "InlineSource",
+    "PlainDirectorySource",
     "Preprocess",
     "Reader",
-    "data_registry",
+    "Source",
+    "source_registry",
 ]

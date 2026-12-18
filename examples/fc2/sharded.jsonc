@@ -32,23 +32,22 @@
     "steps": 2,
     "batch": 2,
     "dynamics": {"type": "sft", "dit": "policy"},
-    "data": {
-      "type": "map",
-      "source": {"type": "plain_directory", "path": "examples/fc2/images"},
-      "transform": {
-        "task": "t2i",
-        "preset": {"type": "flux1", "preferred_resolutions": [[256, 256]]}
-      }
+    "data": {"type": "plain_directory", "path": "examples/fc2/images"},
+    "processor": {
+      "task": "t2i",
+      "preset": {"type": "flux1", "preferred_resolutions": [[256, 256]]}
     },
     "checkpoint": {"path": "runs/fc2/checkpoints"},
     "validation": {
       "every": 1,
       "placement": "draw",
       "data": {
-        "type": "prompts",
-        "prompts": ["A golden retriever in a wildflower meadow at sunset, editorial photograph."],
-        "resolution": [512, 512]
+        "type": "inline",
+        "rows": [
+          {"prompt": "A golden retriever in a wildflower meadow at sunset, editorial photograph.", "image_size": [512, 512]}
+        ]
       },
+      "processor": {"task": "t2i", "preset": "flux1"},
       "sampling": {
         "dit": "policy",
         "sampler": {"type": "grid", "steps": 20, "shift": "linear"}

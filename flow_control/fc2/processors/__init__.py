@@ -1,28 +1,28 @@
-"""Named encoder actors and independent task and preset registries."""
+"""Image tasks, model presets and named encoder actors."""
 
-from .encoders import CLIP, T5, Flux1VAE
-from .presets import (
+from .base import (
     BasePreset,
-    Flux1Decode,
-    Flux1Preset,
-    Flux1Text,
+    BaseProcessor,
     Preset,
+    Processor,
     preset_registry,
+    task_registry,
 )
-from .tasks import T2I, BaseTask, Processor, task_registry
+from .encoders import CLIPTextEncoder, Flux1VAE, T5TextEncoder, TextEncoder
+from .presets import Flux1Preset
+from .tasks import TextToImageProcessor
 
 __all__ = [
-    "CLIP",
-    "T2I",
-    "T5",
     "BasePreset",
-    "BaseTask",
-    "Flux1Decode",
+    "BaseProcessor",
+    "CLIPTextEncoder",
     "Flux1Preset",
-    "Flux1Text",
     "Flux1VAE",
     "Preset",
     "Processor",
+    "T5TextEncoder",
+    "TextEncoder",
+    "TextToImageProcessor",
     "preset_registry",
     "task_registry",
 ]

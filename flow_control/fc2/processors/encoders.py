@@ -1,6 +1,7 @@
 """Frozen FLUX.1 encoders. Each actor owns its own local network."""
 
 import asyncio
+from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Literal, cast
 
 import torch
@@ -19,7 +20,7 @@ if TYPE_CHECKING:
 FLUX1 = "black-forest-labs/FLUX.1-dev"
 
 
-class FrozenEncoder(Actor):
+class FrozenEncoder(Actor, ABC):
     loader: ModelLoader
     micro_batch_size: PositiveInt = 1
 
@@ -30,6 +31,9 @@ class FrozenEncoder(Actor):
         if self._model is None:
             raise RuntimeError(f"{self.name} is not loaded")
         return self._model
+
+    @abstractmethod
+    def load(self) -> None: ...
 
     def install(self, network: nn.Module) -> None:
         self._model = network.eval().requires_grad_(False)
@@ -69,8 +73,8 @@ class TextEncoder(FrozenEncoder):
         ids = await asyncio.to_thread(self.tokenize, prompt)
         return await self._encode(ids.shape[1], upload(ids, self.device))
 
-    def embeddings(self, input_ids: Tensor) -> Tensor:
-        raise NotImplementedError
+    @abstractmethod
+    def embeddings(self, input_ids: Tensor) -> Tensor: ...
 
     @op.batch(limit="micro_batch_size")
     @torch.no_grad()
@@ -80,7 +84,7 @@ class TextEncoder(FrozenEncoder):
 
 
 @actor_registry.register("t5")
-class T5(TextEncoder):
+class T5TextEncoder(TextEncoder):
     type: Literal["t5"] = "t5"
     loader: ModelLoader = ModelLoader(
         pretrained_model_id=FLUX1, subfolder="text_encoder_2"
@@ -105,7 +109,7 @@ class T5(TextEncoder):
 
 
 @actor_registry.register("clip")
-class CLIP(TextEncoder):
+class CLIPTextEncoder(TextEncoder):
     type: Literal["clip"] = "clip"
     loader: ModelLoader = ModelLoader(
         pretrained_model_id=FLUX1, subfolder="text_encoder"

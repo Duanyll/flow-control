@@ -1,20 +1,24 @@
-"""Materialize the same MapRows program used by online training."""
+"""Materialize the training processor's output for reuse."""
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal
 
-from pydantic import PositiveInt
+from pydantic import PositiveInt, field_validator
 from torch import Tensor
 
-from flow_control.data.writer import (
-    RandomCacheWriter,
-    finalize_cache,
-    prepare_output_dir,
+from flow_control.fc2.processors import Processor
+from flow_control.fc2.runtime import (
+    Entry,
+    Row,
+    current,
+    entry_registry,
+    for_each,
+    host,
 )
-from flow_control.fc2.runtime import Entry, Row, current, entry_registry, for_each, host
 
-from .readers import Cache, MapRows
+from .cache import CacheWriter
+from .readers import CacheSource, Source
 
 
 async def _payload(value: Any) -> Any:
@@ -36,28 +40,33 @@ async def _payload(value: Any) -> Any:
 @entry_registry.register("preprocess")
 class Preprocess(Entry):
     type: Literal["preprocess"] = "preprocess"
-    data: MapRows
-    output: Cache
+    data: Source
+    processor: Processor
+    output: CacheSource
     concurrency: PositiveInt = 4
+
+    @field_validator("data")
+    @classmethod
+    def raw_input(cls, data: Source) -> Source:
+        if data.prepared:
+            raise ValueError("Preprocess requires raw input rows")
+        return data
 
     async def main(self) -> None:
         if current().world.rank:
             # One writer owns the cache. Other ranks continue serving encoders.
             return
-        transform = self.data.transform
         metadata = {
-            "backend": "directory",
-            "transform": transform.model_dump(mode="json"),
-            "actors": transform.preset.encoder_configs(),
+            "transform": self.processor.model_dump(mode="json"),
+            "actors": self.processor.preset.encoder_configs(),
         }
-        async with self.data.open() as rows:
-            path = self.output.path
-            await asyncio.to_thread(prepare_output_dir, path, overwrite=False)
+        async with self.data.open() as source:
+            rows = source.map(self.processor.prepare_training_row)
             loop = asyncio.get_running_loop()
             # All writes and cleanup share one lane. A cancelled to_thread can
             # leave a write running, so cleanup must queue behind those writes.
             with ThreadPoolExecutor(max_workers=1) as pool:
-                writer = await loop.run_in_executor(pool, RandomCacheWriter, 0, path)
+                writer = await loop.run_in_executor(pool, CacheWriter, self.output.path)
 
                 async def process(index: int) -> None:
                     row = await _payload(await rows.get(index))
@@ -65,7 +74,6 @@ class Preprocess(Entry):
 
                 try:
                     await for_each(process, range(len(rows)), limit=self.concurrency)
+                    await loop.run_in_executor(pool, writer.finish, metadata)
                 finally:
-                    await loop.run_in_executor(pool, writer.cleanup)
-        # Don't publish meta.json if even one row failed.
-        await asyncio.to_thread(finalize_cache, path, meta=metadata)
+                    await loop.run_in_executor(pool, writer.close)

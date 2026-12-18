@@ -7,7 +7,7 @@ from typing import Any
 import torch
 from torch.distributed.checkpoint.format_utils import dcp_to_torch_save
 
-from flow_control.data.writer import RandomCacheWriter, finalize_cache
+from flow_control.fc2.data.cache import CacheWriter
 from flow_control.fc2.runtime import Runtime
 from flow_control.fc2.training import Steps
 
@@ -16,8 +16,7 @@ from .test_models import write_tiny_flux
 
 def _prepare(path: Path) -> None:
     write_tiny_flux(path / "flux")
-    cache = str(path / "cache")
-    writer = RandomCacheWriter(0, cache)
+    writer = CacheWriter(path / "cache")
     rng = torch.Generator().manual_seed(134)
     for i in range(5):
         writer.write(
@@ -30,8 +29,7 @@ def _prepare(path: Path) -> None:
                 "pooled_prompt_embeds": torch.randn(1, 8, generator=rng),
             }
         )
-    writer.cleanup()
-    finalize_cache(cache, meta={"backend": "directory"})
+    writer.finish({})
 
 
 def _run(

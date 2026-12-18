@@ -1,6 +1,7 @@
 """The online T2I transform is also the producer of FC1-compatible cache rows."""
 
 import asyncio
+import json
 from base64 import urlsafe_b64decode
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,10 +12,13 @@ import torch
 from PIL import Image
 from torch import Tensor, nn
 
-from flow_control.data import Index
-from flow_control.fc2.data import Cache, Images
-from flow_control.fc2.processors import CLIP, T5, Flux1VAE
-from flow_control.fc2.processors.encoders import TextEncoder
+from flow_control.fc2.data import CacheSource, PlainDirectorySource
+from flow_control.fc2.processors import (
+    CLIPTextEncoder,
+    Flux1VAE,
+    T5TextEncoder,
+    TextEncoder,
+)
 from flow_control.fc2.runtime import Row, Runtime
 
 
@@ -36,6 +40,9 @@ class _VAE(nn.Module):
         x = images[:, :1, ::8, ::8].expand(-1, 16, -1, -1)
         return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda: x))
 
+    def decode(self, latents: Tensor, return_dict: bool) -> tuple[Tensor]:
+        return (torch.nn.functional.interpolate(latents[:, :3], scale_factor=8),)
+
 
 @pytest.fixture
 def tiny_encoders(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -51,8 +58,8 @@ def tiny_encoders(monkeypatch: pytest.MonkeyPatch) -> None:
         self.install(_VAE())
 
     monkeypatch.setattr(TextEncoder, "tokenize", tokenize)
-    monkeypatch.setattr(T5, "load", load_text)
-    monkeypatch.setattr(CLIP, "load", load_text)
+    monkeypatch.setattr(T5TextEncoder, "load", load_text)
+    monkeypatch.setattr(CLIPTextEncoder, "load", load_text)
     monkeypatch.setattr(Flux1VAE, "load", load_vae)
 
 
@@ -67,18 +74,15 @@ def _preprocess(path: Path) -> Runtime:
             },
             "entry": {
                 "type": "preprocess",
-                "data": {
-                    "type": "map",
-                    "source": {"path": str(path)},
-                    "transform": {
-                        "task": "t2i",
-                        "preset": {
-                            "type": "flux1",
-                            "t5": "text",
-                            "preferred_resolutions": ["32x32", "32x48"],
-                        },
-                        "save_negative": True,
+                "data": {"type": "plain_directory", "path": str(path)},
+                "processor": {
+                    "task": "t2i",
+                    "preset": {
+                        "type": "flux1",
+                        "t5": "text",
+                        "preferred_resolutions": ["32x32", "32x48"],
                     },
+                    "save_negative": True,
                 },
                 "output": {"path": str(path / "cache")},
             },
@@ -97,17 +101,27 @@ def test_materialize_mixed_shapes(tmp_path: Path) -> None:
 
     original = _preprocess(tmp_path)
     Runtime.model_validate_json(original.model_dump_json()).run()
-    cache = Cache(path=str(tmp_path / "cache"))
-    index = Index.load(cache.path)
-    assert index.meta["actors"]["text"]["loader"]["subfolder"] == "text_encoder_2"
-    assert Images(path=str(tmp_path)).open().image_files == ["图 b.png", "a.png"]
-    assert urlsafe_b64decode(index.entries[0].key).decode() == "图 b.png"
-    assert index.entries[1].key == "a.png"
-    assert [entry.cost for entry in index.entries] == [9, 7]
+    cache = CacheSource(path=tmp_path / "cache")
+    meta = json.loads((cache.path / "meta.json").read_text())
+    assert meta["actors"]["text"]["loader"]["subfolder"] == "text_encoder_2"
+    index = [
+        json.loads(line)
+        for line in (cache.path / "index.jsonl").read_text().splitlines()
+    ]
+    assert urlsafe_b64decode(index[0]["key"]).decode() == "图 b.png"
+    assert index[1]["key"] == "a.png"
+    assert [entry["cost"] for entry in index] == [9, 7]
 
     async def read() -> list[Row]:
-        async with cache.open() as reader:
-            return [await reader.get(i) for i in range(len(reader))]
+        async with (
+            PlainDirectorySource(path=tmp_path).open() as source,
+            cache.open() as reader,
+        ):
+            rows = [await reader.get(i) for i in range(len(reader))]
+            assert [(await source.get(i))["key"] for i in range(len(source))] == [
+                row["key"] for row in rows
+            ]
+            return rows
 
     b, a = asyncio.run(read())
     assert a["clean_latents"].shape == (1, 4, 64)

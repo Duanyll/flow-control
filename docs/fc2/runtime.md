@@ -12,13 +12,12 @@ Run from the repository root with access to `black-forest-labs/FLUX.1-dev`. The 
 uv run flow-control fc2 examples/fc2/online.jsonc
 ```
 
-The `entry.data` subtree pairs a task with a preset. The preset resolves `t5`, `clip` and `vae` by name. For example, set `preset.t5` to `"text"` to use an actor called `text`.
+`entry.data` selects a source. Its `open()` yields a sized `Reader` with async `get(index)`. `entry.processor` pairs an image task with a model preset. `TextToImageProcessor` chooses the caption, trigger words and negative prompt. `Flux1Preset` resolves `t5`, `clip` and `vae` by name and handles the resolution buckets, embeddings, latent layout and image decoding. Set `processor.preset.t5` to `"text"` to bind an actor called `text`.
 
 ```jsonc
 {
-  "type": "map",
-  "source": {"type": "plain_directory", "path": "examples/fc2/images"},
-  "transform": {
+  "data": {"type": "plain_directory", "path": "examples/fc2/images"},
+  "processor": {
     "task": "t2i",
     "preset": {"type": "flux1", "preferred_resolutions": [[256, 256]]}
   }
@@ -32,7 +31,7 @@ uv run flow-control fc2 examples/fc2/preprocess.jsonc
 uv run flow-control fc2 examples/fc2/cached.jsonc
 ```
 
-`Preprocess` uses the same `MapRows` subtree with just the encoders. Choose a fresh output directory. A successful run publishes an index with the transform and encoder settings. The training job needs only the policy actor.
+`Preprocess` and online `Steps` both map `processor.prepare_training_row` over the raw source. Choose a fresh output directory for `Preprocess`. After all writes succeed it publishes the directory cache with the processor and encoder settings. `CacheSource` reads prepared rows from directory, packed and LMDB caches. A cached training entry omits `processor` and needs only the policy actor.
 
 ```jsonc
 {
@@ -48,13 +47,15 @@ uv run flow-control fc2 examples/fc2/cached.jsonc
 
 ```mermaid
 flowchart LR
-    Images --> MapRows
-    MapRows -->|online| SFT
-    MapRows --> Preprocess --> Cache --> SFT
+    PlainDirectorySource --> prepare_training_row
+    prepare_training_row -->|online| Steps
+    prepare_training_row --> Preprocess --> CacheSource --> Steps
     Steps -->|ordered microbatches| SFT
-    SFT -->|velocity, backward, step| Flux1
-    Steps -->|training_state| Flux1
+    SFT -->|velocity, backward, step| Flux1DiT
+    Steps -->|training_state| Flux1DiT
 ```
+
+`Steps` prefetches up to `concurrency` sample coroutines per rank and consumes results in index order. The application loop runs the processors. Worker threads handle blocking filesystem calls and image codecs. Preprocessing and validation use the same loop with bounded concurrency.
 
 `Steps` is the training entry. Its `batch` counts global examples per optimizer update. A short tail uses its actual count. `Steps.micro_batch` bounds examples sharing one backward on each rank. An actor's `micro_batch_size` bounds requests in a device call, including branches such as CFG. To batch two compatible forwards, set both the training microbatch and the policy's limit to two.
 
@@ -75,7 +76,21 @@ Epoch order comes from the Steps seed. The sample key, epoch and purpose determi
 uv run flow-control fc2 examples/fc2/validation.jsonc
 ```
 
-The [validation example](../../examples/fc2/validation.jsonc) reads cached conditions and enables the VAE only during previews. `validation.data` also accepts online prompts with a resolution. Each sample key gets the same initial noise across steps and variants. A preview runs after an optimizer update and writes one PNG per sample under `output/step_XXXXXXX/<variant>/`.
+The [validation example](../../examples/fc2/validation.jsonc) reads cached conditions and enables the VAE only during previews. It sets `t5` and `clip` to `null` in the preset because the cache already contains the embeddings. For raw requests, `InlineSource` supplies JSON rows and defaults each key to its position. `prepare_inference_row` adds conditions while preserving extra row fields. Both paths use `initialize_latents` and `decode_output` on the selected processor. Each sample key gets the same initial noise across steps and variants. A preview runs after an optimizer update and writes one PNG per sample under `output/step_XXXXXXX/<variant>/`.
+
+For example, replace `validation.data` and `validation.processor` with the following fields to use a raw prompt. Place the two text encoders in the validation phase.
+
+```jsonc
+{
+  "data": {
+    "type": "inline",
+    "rows": [{"key": "sunset", "prompt": "A meadow at sunset", "image_size": [512, 512]}]
+  },
+  "processor": {"task": "t2i", "preset": "flux1"}
+}
+```
+
+Select variants on the policy actor.
 
 ```jsonc
 {
@@ -119,6 +134,14 @@ The mesh spans the whole torchrun world. All ranks must supply the same configur
 | Gloo `fc2.control` | Foreground entry decisions, placement boundaries, synchronous seed loading and training progress. Awaiting a boundary leaves the device thread available to peers. |
 | Gloo `fc2.checkpoint` | Lazily created on the first distributed restart or save. Background DCP collectives may overlap foreground decisions. |
 | TCP in the trusted torchrun job | Exported coroutine calls and notifications for sharded batches. Rank 0 orders sharded launches. Each participant takes matching local requests, keeping tensors and autograd graphs local to the requester. |
+
+A training step and preview in the two-rank example run in this order.
+
+1. At startup the default group provides the model mesh. The control group coordinates seed loading and exchanges TCP endpoints before either entry runs.
+2. Ranks queue local requests by actor, method and key. When a batch fills or its timer expires, the rank proposes a launch to rank 0. Rank 0 dispatches one key to all ranks and waits for acknowledgements before dispatching another. Each rank consumes its oldest matching batch, even a partial batch, or supplies an empty list. Batch numbers let rank 0 skip announcements that a previous launch already served.
+3. `Flux1DiT` groups local inputs by shape, reduces the maximum number of groups over the model mesh and pads missing forwards. Each training microbatch ends with a control barrier before backward. After the last backward, entries average the loss on the control group and step the optimizer.
+4. Rank 0 broadcasts the time-based save decision on the control group. All ranks save the final step unconditionally. The checkpoint group can still be writing when validation begins.
+5. Entries drain outstanding peer tasks and exchange placement names on the control group. Each rank applies the placement locally and joins a second barrier. With only one prompt, rank 1 reaches the return boundary early. Its Gloo wait runs in a worker thread so the event loop and device can still serve rank 0's sharded sampling calls and VAE decode. The entries switch back together.
 
 DCP stages the snapshot synchronously on the device thread. The entry retains the upload future and joins it before another save or exit. The writer alternates between two slots, updating `latest.json` only after all shards succeed. Resume with `--update 'entry.checkpoint.resume=true' --update 'entry.steps=3'`. A fresh process reconstructs the same frozen base from the seed before loading the mutable state.
 
@@ -208,15 +231,15 @@ result = await sample(row | {"noisy_latents": noise})
 latents = result["latents"]
 ```
 
-FLUX.1 consumes packed `[1, tokens, 64]` latents, pixel `image_size`, `prompt_embeds` and `pooled_prompt_embeds`. Enable `transform.save_negative` when using negative CFG or SFT conditioning dropout. `Sampling.project` selects fields from the row once for the whole trajectory. A prediction that reads another input declares it in `extra_inputs`. `start(velocity)` creates an async callable for each trajectory or branch, keeping momentum history local to that call.
+FLUX.1 consumes packed `[1, tokens, 64]` latents, pixel `image_size`, `prompt_embeds` and `pooled_prompt_embeds`. Enable `processor.save_negative` when using negative CFG or SFT conditioning dropout. `Sampling.project` selects fields from the row once for the whole trajectory. A prediction that reads another input declares it in `extra_inputs`. `start(velocity)` creates an async callable for each trajectory or branch, keeping momentum history local to that call.
 
 ## Extension points
 
 | Registration | Responsibility |
 |---|---|
 | `actor_registry`, `entry_registry` | Resource lifecycle on `Actor` and application control in `Entry.main` |
-| `data_registry` | `BaseData.open` yields a sized `Reader` with async indexed access |
-| `task_registry`, `preset_registry` | `BaseTask` selects fields and `BasePreset` implements model-family encodings |
+| `source_registry` | `BaseSource.open` yields a sized `Reader` with async indexed access |
+| `task_registry`, `preset_registry` | `BaseProcessor` defines training preparation, inference preparation, latent initialization and decoding. `BasePreset` supplies the operations specific to a weight release |
 | `sampler_registry`, `transition_registry`, `prediction_registry` | Compose trajectory, step and velocity programs with the same async callable interface |
 
 A new DiT actor implements `build_model`, `condition_keys` and `forward_batch`. Use `ModelLoader` to build the real model and its meta skeleton. The runtime has no knowledge of row keys, sampler stages or training steps.

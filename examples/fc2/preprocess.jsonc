@@ -7,21 +7,10 @@
   },
   "entry": {
     "type": "preprocess",
-    "data": {
-      "type": "map",
-      "source": {
-        "type": "plain_directory",
-        "path": "examples/fc2/images"
-      },
-      "transform": {
-        "task": "t2i",
-        "preset": {
-          "type": "flux1",
-          "preferred_resolutions": [
-            [256, 256]
-          ]
-        }
-      }
+    "data": {"type": "plain_directory", "path": "examples/fc2/images"},
+    "processor": {
+      "task": "t2i",
+      "preset": {"type": "flux1", "preferred_resolutions": [[256, 256]]}
     },
     "output": {
       "type": "cache",

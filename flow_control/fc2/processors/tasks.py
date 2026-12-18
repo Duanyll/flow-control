@@ -1,53 +1,58 @@
-"""Pure row programs. The task selects fields, the preset knows the model family."""
+"""Task-specific preparation of training examples and sampling requests."""
 
 import asyncio
-from typing import Annotated, Literal
+from typing import Literal
 
-from pydantic import SerializeAsAny
+from flow_control.fc2.runtime import Row
 
-from flow_control.fc2.runtime import Config, Row
-from flow_control.utils.registry import Registry, RegistryUnion
-
-from .presets import Preset
-
-
-class BaseTask(Config):
-    preset: Preset
-
-    async def __call__(self, row: Row) -> Row:
-        raise NotImplementedError
-
-
-task_registry = Registry("fc2.task", base=BaseTask)
-Processor = SerializeAsAny[Annotated[BaseTask, RegistryUnion(task_registry, "task")]]
+from .base import BaseProcessor, task_registry
 
 
 @task_registry.register("t2i")
-class T2I(BaseTask):
+class TextToImageProcessor(BaseProcessor):
     task: Literal["t2i"] = "t2i"
     save_negative: bool = False
     default_negative_prompt: str = " "
     prepend_trigger_words: str = ""
 
-    async def __call__(self, row: Row) -> Row:
+    def _prompt(self, row: Row) -> str:
         prompt = row.get("prompt")
-        if prompt is None:
-            raise ValueError(f"Missing prompt for training image {row['key']!r}")
+        if not isinstance(prompt, str):
+            raise ValueError(f"Missing text prompt for row {row['key']!r}")
         if not prompt.startswith(self.prepend_trigger_words):
             prompt = self.prepend_trigger_words + prompt
 
+        return prompt
+
+    async def _conditions(self, prompt: str, negative: str | None) -> Row:
+        if negative is None and self.save_negative:
+            negative = self.default_negative_prompt
+        if negative is None:
+            return await self.preset.encode_prompt(prompt)
+
+        async with asyncio.TaskGroup() as tasks:
+            positive = tasks.create_task(self.preset.encode_prompt(prompt))
+            uncond = tasks.create_task(self.preset.encode_prompt(negative))
+        return positive.result() | {"negative": uncond.result()}
+
+    async def prepare_training_row(self, row: Row) -> Row:
+        prompt = self._prompt(row)
+        if "clean_image" not in row:
+            raise ValueError(f"Training row {row['key']!r} needs a clean_image")
         async with asyncio.TaskGroup() as tasks:
             image = tasks.create_task(self.preset.encode_image(row["clean_image"]))
-            text = tasks.create_task(self.preset.encode_prompt(prompt))
-            negative = (
-                tasks.create_task(
-                    self.preset.encode_prompt(self.default_negative_prompt)
-                )
-                if self.save_negative
-                else None
+            text = tasks.create_task(
+                self._conditions(prompt, row.get("negative_prompt"))
             )
-
         encoded = image.result() | text.result()
-        if negative is not None:
-            encoded = encoded | {"negative": negative.result()}
         return encoded | {"key": row["key"], "cost": self.preset.cost(encoded)}
+
+    async def prepare_inference_row(self, row: Row) -> Row:
+        if "image_size" not in row:
+            raise ValueError(
+                f"Sampling row {row['key']!r} needs image_size=(height, width)"
+            )
+        conditions = await self._conditions(
+            self._prompt(row), row.get("negative_prompt")
+        )
+        return row | conditions

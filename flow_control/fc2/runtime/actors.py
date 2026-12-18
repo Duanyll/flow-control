@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -77,13 +78,13 @@ class Actor(Config, revalidate_instances="always"):
     def close(self) -> None: ...
 
 
-class Entry(Config):
+class Entry(Config, ABC):
     """An application program. Its mutable state belongs to one main call."""
 
     def validate_actors(self, actors: Mapping[str, Actor]) -> None: ...
 
-    async def main(self) -> Any:
-        raise NotImplementedError
+    @abstractmethod
+    async def main(self) -> Any: ...
 
 
 actor_registry = Registry("fc2.actor", base=Actor)

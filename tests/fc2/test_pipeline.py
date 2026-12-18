@@ -25,7 +25,7 @@ def test_online_matches_materialized_updates(tmp_path: Path) -> None:
         config["device"] = "cpu"
         entry = config["entry"]
         if name != "cached":
-            entry["data"]["transform"]["preset"]["preferred_resolutions"] = ["32x32"]
+            entry["processor"]["preset"]["preferred_resolutions"] = ["32x32"]
         if name != "online":
             cache = entry["output"] if name == "preprocess" else entry["data"]
             cache["path"] = str(tmp_path / "cache")
@@ -36,6 +36,36 @@ def test_online_matches_materialized_updates(tmp_path: Path) -> None:
                 "dtype": "float32",
             }
             entry["checkpoint"]["path"] = str(checkpoint)
+
+            # Hold the input keys and noise fixed across inline and cached
+            # validation. A cache-only run must need no text encoder actors.
+            validation = load_config_file("examples/fc2/validation.jsonc")["entry"][
+                "validation"
+            ]
+            validation.pop("placement")
+            validation.update(
+                every=2, variants=["default"], output=str(tmp_path / name)
+            )
+            validation["sampling"]["sampler"]["steps"] = 2
+            if name == "cached":
+                config["actors"]["vae"] = "flux1_vae"
+                validation["data"] = entry["data"]
+            else:
+                validation["processor"] = entry["processor"]
+                validation["data"] = {
+                    "type": "inline",
+                    "rows": [
+                        {
+                            "key": f"{key}.png",
+                            "prompt": Path(f"examples/fc2/images/{key}.txt")
+                            .read_text()
+                            .strip(),
+                            "image_size": [32, 32],
+                        }
+                        for key in ("dog", "mug")
+                    ],
+                }
+            entry["validation"] = validation
 
         program = Runtime.model_validate(config)
         loss = Runtime.model_validate_json(program.model_dump_json()).run()
@@ -50,3 +80,8 @@ def test_online_matches_materialized_updates(tmp_path: Path) -> None:
     assert cached["variants"] == online["variants"]
     for key in ("parameters", "optimizer", "scheduler"):
         torch.testing.assert_close(cached[key], online[key], rtol=0, atol=0)
+    for i in range(2):
+        preview = Path(f"step_0000002/default/{i:06d}.png")
+        assert (tmp_path / "cached" / preview).read_bytes() == (
+            tmp_path / "online" / preview
+        ).read_bytes()

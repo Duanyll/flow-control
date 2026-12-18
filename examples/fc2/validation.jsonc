@@ -32,7 +32,10 @@
         "sampler": {"type": "grid", "steps": 20, "shift": "linear"}
       },
       "variants": ["default", "ema", "base"],
-      "decode": {"type": "flux1", "vae": "vae"},
+      "processor": {
+        "task": "t2i",
+        "preset": {"type": "flux1", "t5": null, "clip": null}
+      },
       "output": "runs/fc2/previews"
     }
   }

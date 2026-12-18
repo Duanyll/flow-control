@@ -6,11 +6,12 @@ import time
 from collections import deque
 from collections.abc import AsyncIterator, Mapping
 from itertools import islice
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import PositiveInt
+from pydantic import PositiveInt, model_validator
 
-from flow_control.fc2.data import Data, Reader
+from flow_control.fc2.data import Reader, Source
+from flow_control.fc2.processors import Processor
 from flow_control.fc2.runtime import Actor, Entry, Row, current, entry_registry
 from flow_control.utils.logging import get_logger
 
@@ -26,7 +27,8 @@ class Steps(Entry):
     """Each epoch visits each row once. The last update uses the remaining rows."""
 
     type: Literal["steps"] = "steps"
-    data: Data
+    data: Source
+    processor: Processor | None = None
     dynamics: SFT
     steps: PositiveInt
     batch: PositiveInt
@@ -36,6 +38,14 @@ class Steps(Entry):
     concurrency: PositiveInt = 4
     checkpoint: Checkpoint | None = None
     validation: Validation | None = None
+
+    @model_validator(mode="after")
+    def check_processor(self) -> Self:
+        if not self.data.prepared and self.processor is None:
+            raise ValueError("Training on raw rows requires a processor")
+        if self.data.prepared and self.processor is not None:
+            raise ValueError("Omit processor for training on prepared rows")
+        return self
 
     def validate_actors(self, actors: Mapping[str, Actor]) -> None:
         if self.dynamics.dit.resolve(actors).learn is None:
@@ -93,6 +103,8 @@ class Steps(Entry):
             self.checkpoint.check_path()
 
         async with self.data.open() as data:
+            if self.processor is not None:
+                data = data.map(self.processor.prepare_training_row)
             if len(data) == 0:
                 raise ValueError("Training requires at least one row")
             plan = dict(
@@ -136,7 +148,13 @@ class Steps(Entry):
                     pending = await checkpoint.save(model, plan, step)
                     last_save = time.monotonic()
                 if self.validation is not None:
-                    await self.validation.run(step)
+                    # Reuse the prepared reader. LMDB allows only one handle per process.
+                    shared = (
+                        data
+                        if self.data.prepared and self.validation.data == self.data
+                        else None
+                    )
+                    await self.validation.run(step, shared)
         finally:
             if pending is not None:
                 await pending
