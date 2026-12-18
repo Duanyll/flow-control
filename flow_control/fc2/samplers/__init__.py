@@ -1,21 +1,23 @@
 """Composable sampling programs. Only the injected model leaf submits an op."""
 
 import asyncio
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Coroutine
+from itertools import pairwise
 from typing import Annotated, Any, Literal
 
-import torch
 from pydantic import Field, PositiveInt, SerializeAsAny
 from torch import Tensor
 
 from flow_control.fc2.runtime import Config, Row
-from flow_control.samplers.shift import ConstantShift, Shift
 from flow_control.utils.registry import Registry, RegistryUnion
+
+from .shift import ConstantShift, Shift
 
 type Predict = Callable[[Row], Coroutine[Any, Any, Tensor]]
 
 
-class Program(Config):
+class Program(Config, ABC):
     """One closure per trajectory (or branch). Configs are reusable across requests."""
 
     @property
@@ -28,8 +30,9 @@ class Program(Config):
                 keys.update(child.extra_inputs)
         return keys
 
+    @abstractmethod
     def start(self, velocity: Predict) -> Predict:
-        raise NotImplementedError
+        """Bind a model call and create fresh state for this trajectory."""
 
 
 class BasePrediction(Program):
@@ -46,7 +49,7 @@ Prediction = SerializeAsAny[
 
 
 @prediction_registry.register("model")
-class Model(BasePrediction):
+class ModelPrediction(BasePrediction):
     type: Literal["model"] = "model"
 
     def start(self, velocity: Predict) -> Predict:
@@ -54,10 +57,10 @@ class Model(BasePrediction):
 
 
 @prediction_registry.register("cfg")
-class Cfg(BasePrediction):
+class CfgPrediction(BasePrediction):
     type: Literal["cfg"] = "cfg"
     scale: float = 1.0
-    prediction: Prediction = Model()
+    prediction: Prediction = ModelPrediction()
     negative: Prediction | None = None
     negative_condition: Literal["negative", "positive"] = "negative"
 
@@ -93,9 +96,9 @@ class Cfg(BasePrediction):
 
 
 @prediction_registry.register("momentum")
-class Momentum(BasePrediction):
+class MomentumPrediction(BasePrediction):
     type: Literal["momentum"] = "momentum"
-    prediction: Prediction = Model()
+    prediction: Prediction = ModelPrediction()
     alpha: float
     beta: float = Field(ge=0, le=1)
 
@@ -124,9 +127,9 @@ Transition = SerializeAsAny[
 
 
 @transition_registry.register("euler")
-class Euler(BaseTransition):
+class EulerTransition(BaseTransition):
     type: Literal["euler"] = "euler"
-    prediction: Prediction = Model()
+    prediction: Prediction = ModelPrediction()
 
     def start(self, velocity: Predict) -> Predict:
         predict = self.prediction.start(velocity)
@@ -151,11 +154,11 @@ Sampler = SerializeAsAny[
 
 
 @sampler_registry.register("grid")
-class Grid(BaseSampler):
+class GridSampler(BaseSampler):
     type: Literal["grid"] = "grid"
     steps: PositiveInt = 20
     shift: Shift = ConstantShift()
-    transition: Transition = Euler()
+    transition: Transition = EulerTransition()
 
     @property
     def extra_inputs(self) -> set[str]:
@@ -165,13 +168,8 @@ class Grid(BaseSampler):
         step = self.transition.start(velocity)
 
         async def sample(row: Row) -> Tensor:
-            curve = self.shift.curve(dict(row), self.steps)
-            u = torch.linspace(
-                curve.inverse(1.0), curve.inverse(0.0), self.steps + 1, device="cpu"
-            )
-            sigmas = [1.0, *curve(u)[1:-1].tolist(), 0.0]
             x = row["noisy_latents"]
-            for sigma, end in zip(sigmas[:-1], sigmas[1:], strict=True):
+            for sigma, end in pairwise(self.shift.sigmas(row, self.steps)):
                 x = await step(
                     row | {"noisy_latents": x, "sigma": sigma, "sigma_next": end}
                 )

@@ -1,24 +1,22 @@
 """FC2 model actors and their reusable configuration."""
 
-from flow_control.adapters.variants import AliasVariant, EmaVariant
-from flow_control.adapters.variants import LoraVariant as LoRA
-
 from .dit import DiT, Sampling
-from .flux1 import Flux1
+from .flux1 import Flux1DiT
 from .learning import AdamW, LearnableMixin, Learning
 from .loader import ModelLoader
-from .variants import VariantsMixin
+from .slots import LoRAVariant
+from .variants import AliasVariant, EmaVariant, VariantsMixin
 
 __all__ = [
     "AdamW",
+    "AliasVariant",
     "DiT",
-    "Flux1",
+    "EmaVariant",
+    "Flux1DiT",
     "LearnableMixin",
     "Learning",
-    "LoRA",
-    "AliasVariant",
-    "EmaVariant",
-    "VariantsMixin",
+    "LoRAVariant",
     "ModelLoader",
     "Sampling",
+    "VariantsMixin",
 ]

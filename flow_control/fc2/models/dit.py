@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from abc import abstractmethod
 from functools import partial
 from pathlib import Path
 from typing import ClassVar
@@ -12,7 +13,7 @@ from pydantic import PositiveInt
 from torch import Tensor, nn
 
 from flow_control.fc2.runtime import ActorName, Config, Row, current, op, rpc
-from flow_control.fc2.samplers import Grid, Sampler
+from flow_control.fc2.samplers import GridSampler, Sampler
 from flow_control.utils.upcasting import cast_trainable_parameters
 
 from .learning import LearnableMixin
@@ -26,16 +27,17 @@ class DiT(LearnableMixin):
     micro_batch_size: PositiveInt = 1
     condition_keys: ClassVar[frozenset[str]] = frozenset()
 
+    @abstractmethod
     def build_model(self, meta: bool) -> nn.Module:
-        raise NotImplementedError
+        """Load the base model or construct its empty meta-device skeleton."""
 
     def _build(self, meta: bool = False) -> nn.Module:
-        model = self._model = self.build_model(meta).requires_grad_(self.trainable)
+        model = self.build_model(meta).requires_grad_(self.trainable)
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(
                 self.learn.seed if self.learn else 0
             )
-            self._realize(torch.device("meta" if meta else "cpu"))
+            self.install_variants(model, meta)
         if self.learn and self.learn.trainable_dtype is not None:
             cast_trainable_parameters(model, self.learn.trainable_dtype)
         return model
@@ -56,8 +58,7 @@ class DiT(LearnableMixin):
         # as one value so a removed slot is detected too.
         signature = json.dumps(self.variant_config(), sort_keys=True)
         ensure_seed(path, signature, self._build, group)
-        self._model = None
-        self._full.clear()
+        self._weights = None
         model = self._build(meta=True)
         shard(model, mesh, self.device, group, path, signature)
 
@@ -74,15 +75,12 @@ class DiT(LearnableMixin):
 
     def sleep(self) -> None:
         self._park_training()
-        self._ema_tensors.clear()
         self.model.cpu()
 
     def close(self) -> None:
         self._release_training()
         self._tail = None
-        self._ema_tensors.clear()
-        self._full.clear()
-        self._model = None
+        self._weights = None
 
     async def velocity(
         self, row: Row, *, variant: str = "default", grad: bool = False
@@ -99,16 +97,16 @@ class DiT(LearnableMixin):
         with self.use_variant(variant), torch.set_grad_enabled(grad):
             return self.forward_batch(rows)
 
+    @abstractmethod
     def forward_batch(self, rows: list[Row]) -> list[Tensor]:
         """One fp32 velocity per input, in request order. May issue several forwards."""
-        raise NotImplementedError
 
 
 class Sampling(Config):
     """Bind a serializable trajectory to an actor by name at the call site."""
 
     dit: ActorName[DiT]
-    sampler: Sampler = Grid()
+    sampler: Sampler = GridSampler()
     variant: str = "default"
 
     def project(self, row: Row) -> tuple[Row]:

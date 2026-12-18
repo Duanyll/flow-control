@@ -10,14 +10,14 @@ from flow_control.fc2.models import (
     AliasVariant,
     DiT,
     EmaVariant,
-    Flux1,
+    Flux1DiT,
     Learning,
-    LoRA,
+    LoRAVariant,
     ModelLoader,
     Sampling,
 )
 from flow_control.fc2.runtime import ActorName, Binding, Entry, Row, Runtime, switch
-from flow_control.fc2.samplers import Grid
+from flow_control.fc2.samplers import GridSampler
 
 
 def write_tiny_flux(path: Path) -> None:
@@ -103,7 +103,7 @@ class _FluxRun(Entry):
         # A second use of the same snapshot must start from its original moments.
         await actor.restore(checkpoint)
         await switch("sample")
-        sample = Sampling(dit=self.policy, sampler=Grid(steps=1), variant="ema")
+        sample = Sampling(dit=self.policy, sampler=GridSampler(steps=1), variant="ema")
         sampled = await Sampling.model_validate_json(sample.model_dump_json())(rows[0])
         assert not sampled["latents"].requires_grad
         torch.testing.assert_close(sampled["latents"], rows[0]["noisy_latents"] - ema)
@@ -121,11 +121,11 @@ def test_flux_velocity_and_update_after_sleep(tmp_path: Path) -> None:
     write_tiny_flux(tmp_path)
 
     def run(checkpointing: bool) -> dict[str, Any]:
-        actor = Flux1(
+        actor = Flux1DiT(
             loader=ModelLoader(pretrained_model_id=str(tmp_path), dtype=torch.float32),
             variants={
-                "default": LoRA(rank=2, alpha=1),
-                "other": LoRA(rank=2, alpha=1),
+                "default": LoRAVariant(rank=2, alpha=1),
+                "other": LoRAVariant(rank=2, alpha=1),
                 "ema": EmaVariant(decay=0.5),
                 "ref": AliasVariant(of="base"),
             },

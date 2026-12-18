@@ -9,13 +9,14 @@ from functools import partial
 from typing import Literal
 
 import torch
-from pydantic import Field, NonNegativeFloat
+from pydantic import Field
 from torch import Tensor
 
 from flow_control.fc2.models import DiT
 from flow_control.fc2.runtime import ActorName, Config, Row, current, host, upload
-from flow_control.fc2.samplers import Model, Prediction
-from flow_control.training.weighting import LossWeighting, UniformLossWeighting
+from flow_control.fc2.samplers import ModelPrediction, Prediction
+
+from .weighting import LogitNormalTimestep, LossWeighting, UniformLossWeighting
 
 
 @dataclass(frozen=True)
@@ -28,21 +29,12 @@ class Update:
     loss_scale: float
 
 
-class LogitNormal(Config):
-    type: Literal["logit_normal"] = "logit_normal"
-    mean: float = 0.0
-    std: NonNegativeFloat = 1.0
-
-    def sample(self, generator: torch.Generator) -> Tensor:
-        return torch.normal(self.mean, self.std, size=(), generator=generator).sigmoid()
-
-
 class SFT(Config):
     type: Literal["sft"] = "sft"
     dit: ActorName[DiT]
-    timestep: LogitNormal = LogitNormal()
+    timestep: LogitNormalTimestep = LogitNormalTimestep()
     weighting: LossWeighting = UniformLossWeighting()
-    prediction: Prediction = Model()
+    prediction: Prediction = ModelPrediction()
     cfg_drop_prob: float = Field(default=0.0, ge=0.0, le=1.0)
 
     def point(self, row: Row, model: DiT, batch: Update) -> Row:

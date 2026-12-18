@@ -7,14 +7,14 @@ from pydantic import TypeAdapter
 from torch import Tensor
 
 from flow_control.fc2.runtime import Row
-from flow_control.fc2.samplers import Cfg, Momentum, Sampler
+from flow_control.fc2.samplers import CfgPrediction, MomentumPrediction, Sampler
 
 
 def test_current_condition_and_branch_history() -> None:
     # FC1 derived/follow at 9414778 kept the other branch's first embedding.
     # A replacement row should update the point, without losing momentum.
     async def velocity(row: Row) -> Tensor:
-        return row["prompt_embeds"]
+        return row["prompt_embeds"] * row.get("sigma", 1.0)
 
     async def check() -> None:
         row = Row(
@@ -24,10 +24,10 @@ def test_current_condition_and_branch_history() -> None:
             noisy_latents=torch.zeros(1, 1, 1),
         )
         other = row | {"prompt_embeds": torch.tensor(2.0)}
-        predict = Cfg(scale=2, negative_condition="positive").start(velocity)
+        predict = CfgPrediction(scale=2, negative_condition="positive").start(velocity)
         assert await predict(row) == 1
         assert await predict(other) == 2
-        cfg = Cfg(scale=2, prediction=Momentum(alpha=1, beta=0.5))
+        cfg = CfgPrediction(scale=2, prediction=MomentumPrediction(alpha=1, beta=0.5))
         a, b = cfg.start(velocity), cfg.start(velocity)
         assert await a(row) == -1
         assert await a(other) == 3
@@ -38,12 +38,14 @@ def test_current_condition_and_branch_history() -> None:
             {
                 "type": "grid",
                 "steps": 2,
+                "shift": 3.0,
                 "transition": {"type": "euler", "prediction": 2.0},
             }
         )
         rebuilt = codec.validate_json(codec.dump_json(grid))
         assert "negative" in rebuilt.extra_inputs
-        assert (await rebuilt.start(velocity)(row)).item() == 1
+        # The shift moves the midpoint to 3/4. CFG yields velocity -sigma.
+        assert (await rebuilt.start(velocity)(row)).item() == 0.25 + 0.75**2
         assert row["noisy_latents"].item() == 0 and "sigma" not in row
 
     asyncio.run(check())

@@ -1,56 +1,259 @@
-"""Named weights are part of one actor. Each forward selects a native LoRA slot."""
+"""An actor's named weight sets, resolved before its first load."""
 
-from typing import Annotated, Any
+import copy
+from abc import abstractmethod
+from collections.abc import Callable, Generator, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Annotated, Any, ClassVar, Literal
 
-from pydantic import Field, PrivateAttr, field_validator
+import torch
+from pydantic import Field, PrivateAttr
 from torch import Tensor, nn
+from torch.utils.checkpoint import checkpoint
 
-from flow_control.adapters.variants import AliasVariant, EmaVariant, LoraVariant
-from flow_control.adapters.weights import VariantsMixin as NativeVariants
-from flow_control.fc2.runtime import Actor, op
+from flow_control.fc2.runtime import Actor, Config, op
+from flow_control.utils.registry import Registry, RegistryUnion
+
+from .slots import LoRAVariant, SlotTargets, Targets
+
+
+class BaseWarmup(Config):
+    @abstractmethod
+    def decay(self, count: Tensor, target: float) -> float: ...
+
+
+warmup_registry = Registry("fc2.ema_warmup", base=BaseWarmup)
+Warmup = Annotated[BaseWarmup, RegistryUnion(warmup_registry, "type")]
+
+
+@warmup_registry.register("none")
+class NoWarmup(BaseWarmup):
+    type: Literal["none"] = "none"
+
+    def decay(self, count: Tensor, target: float) -> float:
+        return target
+
+
+@warmup_registry.register("standard")
+class StandardWarmup(BaseWarmup):
+    type: Literal["standard"] = "standard"
+
+    def decay(self, count: Tensor, target: float) -> float:
+        step = int(count)
+        return min(target, (step + 1) / (step + 10))
+
+
+@warmup_registry.register("linear_ramp")
+class LinearRampWarmup(BaseWarmup):
+    type: Literal["linear_ramp"] = "linear_ramp"
+    flat_steps: int = 0
+    ramp_rate: float = 0.001
+
+    def decay(self, count: Tensor, target: float) -> float:
+        return min(target, max(int(count) - self.flat_steps, 0) * self.ramp_rate)
+
+
+class EmaVariant(Config):
+    type: Literal["ema"] = "ema"
+    of: str = "default"
+    decay: float
+    every: Literal["step", "epoch"] = "step"
+    warmup: Warmup = NoWarmup()
+
+
+class AliasVariant(Config):
+    type: Literal["alias"] = "alias"
+    of: str
+
 
 Variant = Annotated[
-    LoraVariant | EmaVariant | AliasVariant, Field(discriminator="type")
+    LoRAVariant | EmaVariant | AliasVariant, Field(discriminator="type")
 ]
 
 
-class VariantsMixin(NativeVariants, Actor):
-    """Reuse FC1 slot installation, alias resolution, pinned recompute and EMA."""
+class _ModelWeights:
+    """Index modules, never tensors. FSDP and device moves can replace parameters."""
 
+    def __init__(self, model: nn.Module) -> None:
+        self.base = model
+        self.full = nn.ModuleDict()
+        self.counts = nn.Module()
+        self.slots: dict[str, list[nn.ModuleDict]] = {}
+
+    def owned(self) -> Iterator[nn.Module]:
+        yield self.full
+        yield self.counts
+        for name, holders in self.slots.items():
+            for holder in holders:
+                yield holder[name]
+
+    def parameters(self, name: str) -> list[Tensor]:
+        if name == "base":
+            owned = {p for module in self.owned() for p in module.parameters()}
+            return [p for p in self.base.parameters() if p not in owned]
+        if name in self.full:
+            return list(self.full[name].parameters())
+        return [p for holder in self.slots[name] for p in holder[name].parameters()]
+
+    def checkpoint(self) -> dict[str, Tensor]:
+        """Keep all trainable parameters, frozen variants and EMA counters."""
+        keep: set[Tensor] = set()
+        for module in self.owned():
+            keep.update(module.parameters())
+            keep.update(module.buffers())
+        return {
+            key: value.detach()
+            for key, value in self.base.state_dict(keep_vars=True).items()
+            if value.requires_grad or value in keep
+        }
+
+
+class VariantsMixin(Actor):
+    """Resolve names once, then install a private set of weights on each load."""
+
+    trainable: bool = False
     variants: dict[str, Variant] = {}
-    _model: nn.Module | None = PrivateAttr(default=None)
+    lora_target_modules: ClassVar[Targets] = "all-linear"
+    lora_exclude_modules: ClassVar[tuple[str, ...]] = ()
+    lora_extra_trainable: ClassVar[tuple[str, ...]] = ()
+
+    _resolved: dict[str, str] = PrivateAttr()
+    _active: ContextVar[str] = PrivateAttr()
+    _weights: _ModelWeights | None = PrivateAttr(default=None)
+
+    def model_post_init(self, context: object, /) -> None:
+        super().model_post_init(context)
+        self._resolved = {"base": "base"}
+        if "default" not in self.variants:
+            self._resolved["default"] = "base"
+        visiting: set[str] = set()
+
+        def visit(name: str) -> str:
+            if name in self._resolved:
+                return self._resolved[name]
+            if name in visiting:
+                raise ValueError(f"Cycle in variants at {name!r}")
+            variant = self.variants.get(name)
+            if variant is None:
+                raise ValueError(f"Unknown variant source {name!r}")
+            visiting.add(name)
+            source = visit(variant.of)
+            visiting.remove(name)
+            if isinstance(variant, LoRAVariant) and source != "base":
+                raise ValueError(f"LoRA {name!r} must target the base weights")
+            self._resolved[name] = source if isinstance(variant, AliasVariant) else name
+            return self._resolved[name]
+
+        for name in self.variants:
+            if name == "base" or not name or "." in name:
+                raise ValueError(f"Invalid variant name {name!r}. 'base' is reserved")
+            visit(name)
+        default = self.resolve("default")
+        self._active = ContextVar("variant", default=default)
+
+    def resolve(self, name: str) -> str:
+        if name not in self._resolved:
+            raise ValueError(
+                f"Unknown model variant {name!r}. Available names are {list(self._resolved)}"
+            )
+        return self._resolved[name]
+
+    @contextmanager
+    def use_variant(self, name: str) -> Generator[None]:
+        token = self._active.set(self.resolve(name))
+        try:
+            yield
+        finally:
+            self._active.reset(token)
+
+    def pinned_checkpoint(self) -> Callable[..., Any]:
+        """Backward can recompute several variants in any order."""
+        select = self.use_variant
+        active = self._active
+
+        def run(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+            name = active.get()
+
+            def pinned(*inputs: Any, **options: Any) -> Any:
+                with select(name):
+                    return function(*inputs, **options)
+
+            return checkpoint(pinned, *args, use_reentrant=False, **kwargs)
+
+        return run
+
+    @property
+    def weights(self) -> _ModelWeights:
+        if self._weights is None:
+            raise RuntimeError(f"Actor {self.name!r} has no loaded model")
+        return self._weights
 
     @property
     def model(self) -> nn.Module:
-        if self._model is None:
-            raise RuntimeError(f"Actor {self.name!r} has no loaded model")
-        return self._model
+        return self.weights.base
 
     @property
-    def transformer(self) -> nn.Module:
+    def selected_model(self) -> nn.Module:
+        active = self._active.get()
+        copies = self.weights.full
+        if active in copies:
+            return copies[active]
         return self.model
 
-    @field_validator("variants")
-    @classmethod
-    def check_variants(cls, variants: dict[str, Variant]) -> dict[str, Variant]:
-        if "base" in variants:
-            raise ValueError("'base' names the loaded weights")
-        for name, variant in variants.items():
-            if not name or "." in name:
-                raise ValueError(f"Invalid module name for variant {name!r}")
-            if isinstance(variant, LoraVariant) and variant.rank <= 0:
-                raise ValueError(f"LoRA {name!r} needs a positive rank")
-            # Walk before the native selector resolves 'default' in model_post_init.
-            seen = set()
-            key = name
-            while key in variants:
-                if key in seen:
-                    raise ValueError(f"Cycle in variant {name!r} at {key!r}")
-                seen.add(key)
-                key = variants[key].of
-            if key not in {"default", "base"}:
-                raise ValueError(f"Unknown source {key!r} for variant {name!r}")
-        return variants
+    def install_variants(self, model: nn.Module, meta: bool) -> None:
+        weights = self._weights = _ModelWeights(model)
+        # The resolver inserts sources before dependents, preserving declaration
+        # order otherwise. This also fixes the RNG and optimizer parameter order.
+        ordered = {
+            name: self.variants[name]
+            for name, target in self._resolved.items()
+            if target == name and name != "base"
+        }
+
+        # Build full EMA copies before adding any LoRA modules to the base.
+        extras: dict[str, Sequence[str]] = {}
+        for name, variant in ordered.items():
+            if isinstance(variant, LoRAVariant):
+                extras[name] = (
+                    self.lora_extra_trainable
+                    if variant.extra_trainable is None
+                    else variant.extra_trainable
+                )
+            elif isinstance(variant, EmaVariant):
+                source = self.resolve(variant.of)
+                if source == "base" or source in weights.full:
+                    origin = model if source == "base" else weights.full[source]
+                    weights.full[name] = (
+                        copy.deepcopy(origin).float().requires_grad_(False)
+                    )
+                count = torch.zeros(
+                    (), dtype=torch.long, device="meta" if meta else "cpu"
+                )
+                weights.counts.register_buffer(name, count)
+
+        if extras:
+            layers = SlotTargets(model, self._active, extras)
+            for name, variant in ordered.items():
+                if isinstance(variant, LoRAVariant):
+                    targets = (
+                        self.lora_target_modules
+                        if variant.target_modules is None
+                        else variant.target_modules
+                    )
+                    weights.slots[name] = layers.install(
+                        name, variant, targets, self.lora_exclude_modules, meta
+                    )
+                elif isinstance(variant, EmaVariant) and name not in weights.full:
+                    source = self.resolve(variant.of)
+                    weights.slots[name] = weights.slots[source]
+                    for holder in weights.slots[name]:
+                        holder[name] = (
+                            copy.deepcopy(holder[source]).float().requires_grad_(False)
+                        )
+
+        model.add_module("variants", weights.full)
+        model.add_module("variant_counts", weights.counts)
 
     def variant_config(self) -> dict[str, Any]:
         """Fields that determine the initialized weights and their state layout."""
@@ -66,16 +269,20 @@ class VariantsMixin(NativeVariants, Actor):
         )
 
     def checkpoint_weights(self) -> dict[str, Tensor]:
-        """Views of all trainable state, frozen slots and EMA counters."""
-        keep: set[Tensor] = set(self.trainable_parameters())
-        for owner in self.variant_modules():
-            keep.update(owner.parameters())
-            keep.update(owner.buffers())
-        return {
-            key: value.detach()
-            for key, value in self.model.state_dict(keep_vars=True).items()
-            if value in keep
-        }
+        return self.weights.checkpoint()
+
+    @torch.no_grad()
+    def update_variants(self, every: Literal["step", "epoch"]) -> None:
+        for name, variant in self.variants.items():
+            if not isinstance(variant, EmaVariant) or variant.every != every:
+                continue
+            count = self.weights.counts.get_buffer(name)
+            decay = variant.warmup.decay(count, variant.decay)
+            if decay < 1:
+                target = self.weights.parameters(name)
+                source = self.weights.parameters(self.resolve(variant.of))
+                torch._foreach_lerp_(target, [p.float() for p in source], 1 - decay)
+            count.add_(1)
 
     async def update_epoch(self) -> None:
         if any(

@@ -1,6 +1,5 @@
 """FLUX.1 velocity and shape-aware batching for packed T2I latents."""
 
-from functools import partial
 from itertools import groupby
 from typing import Any, ClassVar, Literal, cast
 
@@ -9,7 +8,6 @@ import torch.distributed as dist
 from einops import rearrange
 from pydantic import PrivateAttr
 from torch import Tensor, nn
-from torch.utils.checkpoint import checkpoint
 
 from flow_control.fc2.runtime import Row, actor_registry
 
@@ -44,7 +42,7 @@ def _layout(row: Row) -> tuple:
 
 
 @actor_registry.register("flux1")
-class Flux1(DiT):
+class Flux1DiT(DiT):
     type: Literal["flux1"] = "flux1"
     loader: ModelLoader = ModelLoader(
         pretrained_model_id="black-forest-labs/FLUX.1-dev", subfolder="transformer"
@@ -68,9 +66,7 @@ class Flux1(DiT):
         if self.learn and self.learn.gradient_checkpointing:
             # One loss can span multiple LoRA slots. Each block must recompute
             # under its own forward's selector, independent of backward order.
-            model.enable_gradient_checkpointing(
-                self.pin_variant(partial(checkpoint, use_reentrant=False))
-            )
+            model.enable_gradient_checkpointing(self.pinned_checkpoint())
         return model
 
     def _padding(self) -> Row:
@@ -111,7 +107,8 @@ class Flux1(DiT):
         return outputs
 
     def _predict(self, rows: list[Row]) -> Tensor:
-        dtype = torch.float32 if self.fp32_copy_active() else self.loader.dtype
+        model = self.selected_model
+        dtype = self.loader.dtype if model is self.model else torch.float32
 
         def batch(field: str) -> Tensor:
             values = [row[field] for row in rows]
@@ -150,7 +147,7 @@ class Flux1(DiT):
         else:
             sigma = torch.tensor(times, dtype=dtype).to(x.device, non_blocking=True)
         guidance = x.new_full((len(rows),), self.guidance) if self._guided else None
-        output = self.module()(
+        output = model(
             hidden_states=x,
             timestep=sigma,
             guidance=guidance,
