@@ -160,7 +160,8 @@ class SftTrainer(
                         f"CFG drop prob is set to {self.cfg_drop_prob}, but no negative (unconditional) row available.",
                     )
                 else:  # the dropped row keeps its negative for a guided train_predictor
-                    row = {**negative, "negative": row["negative"]}
+                    dropped: Row = {**negative, "negative": row["negative"]}
+                    row = dropped
             timestep = self.timestep_weighting.sample_timesteps(1)
             noise = torch.randn_like(row["clean_latents"], dtype=torch.float32)
             points.append(self.noised_point(row, float(timestep), noise))

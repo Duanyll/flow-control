@@ -51,7 +51,7 @@ dev = [
     "seaborn>=0.13.2",
     "py-spy>=0.4.3",
     "scipy>=1.18.1",
-    "ty>=0.0.109",
+    "ty>=1.5.0",
     "pytest>=9.2.0",
     "pytest-subtests>=0.15.0",
 ]
@@ -96,13 +96,11 @@ xformers = [
 diffusers = { git = "https://github.com/huggingface/diffusers.git", rev = "d3d8af89e5b08a352cf47bba3a451c5fed9a49b1" }
 
 [[tool.uv.index]]
-url = "https://mirrors.aliyun.com/pypi/simple/"
-default = true
+url = "https://pypi.org/simple/"
 
 [[tool.uv.index]]
-name = "pytorch"
-url = "https://download.pytorch.org/whl/cu132"
-explicit = true
+url = "https://mirrors.aliyun.com/pypi/simple/"
+default = true
 
 [tool.ruff.lint]
 select = [
@@ -133,6 +131,11 @@ exclude = [
     "flow_control/third_party/**",
     "notebooks/**",
 ]
+
+[[tool.uv.index]]
+name = "pytorch"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10
