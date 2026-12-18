@@ -1,8 +1,8 @@
 """Step-counted training. Only a completed update advances the restart cursor."""
 
 import asyncio
+import math
 import random
-import time
 from collections import deque
 from collections.abc import AsyncIterator, Mapping
 from itertools import islice
@@ -12,11 +12,12 @@ from pydantic import PositiveInt, model_validator
 
 from flow_control.fc2.data import Reader, Source
 from flow_control.fc2.processors import Processor
-from flow_control.fc2.runtime import Actor, Entry, Row, current, entry_registry
+from flow_control.fc2.runtime import Actor, Entry, current, entry_registry
 from flow_control.utils.logging import get_logger
 
-from .checkpoint import Checkpoint
-from .sft import SFT, Update
+from .checkpoint import Checkpoint, saves
+from .sft import SFT
+from .update import Microbatch, Update
 from .validation import Validation
 
 logger = get_logger(__name__)
@@ -61,20 +62,26 @@ class Steps(Entry):
 
     async def _rows(
         self, tasks: asyncio.TaskGroup, data: Reader, indices: list[int]
-    ) -> AsyncIterator[list[Row]]:
+    ) -> AsyncIterator[Microbatch]:
         """Overlap local reads with training and give every rank the same number of rounds."""
-        world = current().world
+        world = current().world.entries
         source = iter(indices[world.rank :: world.size])
         pending = deque(
             tasks.create_task(data.get(i)) for i in islice(source, self.concurrency)
         )
-        for _ in range(0, len(indices), self.micro_batch * world.size):
+        group = self.dynamics.dit.get().shard_group
+        for start in range(0, len(indices), self.micro_batch * world.size):
             batch = []
             while pending and len(batch) < self.micro_batch:
                 batch.append(await pending.popleft())
                 if (index := next(source, None)) is not None:
                     pending.append(tasks.create_task(data.get(index)))
-            yield batch
+            # An entirely empty replica still owes a gradient reduction. Other
+            # empty shard members already participate via passive launches.
+            if not batch and (group is None or group.rank() == 0):
+                yield Microbatch([await data.get(indices[start])], padding=True)
+            else:
+                yield Microbatch(batch)
 
     async def _batches(
         self, size: int, step: int
@@ -93,12 +100,8 @@ class Steps(Entry):
                     break
 
     async def main(self) -> float | None:
-        world = current().world
         model = self.dynamics.dit.get()
-        if world.size > 1 and (model.mesh is None or model.mesh.size() != world.size):
-            raise ValueError(
-                "Distributed Steps needs a policy sharded over the whole world"
-            )
+        model.check_training_mesh()
         if self.checkpoint:
             self.checkpoint.check_path()
 
@@ -117,36 +120,32 @@ class Steps(Entry):
             return await self._run(data, plan, step)
 
     async def _run(self, data: Reader, plan: dict[str, int], step: int) -> float | None:
-        world = current().world
+        world = current().world.entries
         model = self.dynamics.dit.get()
-        checkpoint = self.checkpoint
-        last_save = time.monotonic()
         loss = None
-        pending = None
-        try:
+        async with saves(self.checkpoint, model, plan, self.steps) as save:
             async for epoch, indices, end_epoch in self._batches(len(data), step):
                 async with asyncio.TaskGroup() as tasks:
                     rows = self._rows(tasks, data, indices)
                     # FSDP averages across ranks. Use the true global count,
                     # including when the last round has an empty rank.
                     loss = await self.dynamics.update(
-                        Update(rows, self.seed, epoch, world.size / len(indices))
+                        Update(
+                            rows,
+                            self.seed,
+                            epoch,
+                            world.size / len(indices),
+                            rounds=math.ceil(
+                                len(indices) / (self.micro_batch * world.size)
+                            ),
+                        )
                     )
                 step += 1
                 if end_epoch:
                     await model.update_epoch()
                 if world.rank == 0:
                     logger.info("step %d/%d  train/loss %.7g", step, self.steps, loss)
-                if checkpoint and (
-                    step == self.steps
-                    or await world.broadcast(
-                        time.monotonic() - last_save >= checkpoint.seconds
-                    )
-                ):
-                    if pending is not None:
-                        await asyncio.shield(pending)
-                    pending = await checkpoint.save(model, plan, step)
-                    last_save = time.monotonic()
+                await save(step)
                 if self.validation is not None:
                     # Reuse the prepared reader. LMDB allows only one handle per process.
                     shared = (
@@ -155,7 +154,4 @@ class Steps(Entry):
                         else None
                     )
                     await self.validation.run(step, shared)
-        finally:
-            if pending is not None:
-                await pending
         return loss

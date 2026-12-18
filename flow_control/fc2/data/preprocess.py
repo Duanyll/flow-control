@@ -53,7 +53,7 @@ class Preprocess(Entry):
         return data
 
     async def main(self) -> None:
-        if current().world.rank:
+        if current().world.entries.rank:
             # One writer owns the cache. Other ranks continue serving encoders.
             return
         metadata = {

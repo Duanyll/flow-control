@@ -110,6 +110,8 @@ class Peers:
                 (*addr, self._token),
                 group=rt.world.control_group,
             )
+            if rt.world.entries.rank < 0:
+                return await rt.worker()
             result = await rt.entry.main()
             await rt.boundary("exit")
             return result

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import AsyncGenerator, Generator
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from typing import Any, Literal, Self
@@ -21,9 +22,10 @@ from .actors import (
     current,
 )
 from .device import DeviceQueue
+from .operations import dispatch
 from .peers import Peers
 from .shard import Shard
-from .world import World
+from .world import Mesh, Ranks, World
 
 
 class Target(Config):
@@ -44,16 +46,21 @@ class Runtime(Config):
     placements: dict[str, Placement] = Field(default_factory=dict)
     initial: str | None = None
     sharded: tuple[str, ...] = ()
+    meshes: dict[str, Mesh] = Field(default_factory=dict)
+    entry_ranks: Ranks | None = None
+    cpu_ranks: Ranks = ()
 
     _world: World = PrivateAttr()
     _peers: Peers = PrivateAttr()
     _shard: Shard = PrivateAttr()
     _placement: str | None = PrivateAttr(default=None)
-    _targets: dict[str, str | Target] = PrivateAttr(default_factory=dict)
+    _targets: dict[str, Target] = PrivateAttr(default_factory=dict)
     _cursor: dict[str, int] = PrivateAttr(default_factory=dict)
     _queue: DeviceQueue | None = PrivateAttr(default=None)
     _loaded: list[Actor] = PrivateAttr(default_factory=list)
     _ready: dict[str, str] = PrivateAttr(default_factory=dict)
+    _layouts: dict[str | None, dict[str, Target]] = PrivateAttr(default_factory=dict)
+    _initialized: set[str] = PrivateAttr(default_factory=set)
     _busy: int = PrivateAttr(default=0)
     _switching: bool = PrivateAttr(default=False)
 
@@ -79,7 +86,9 @@ class Runtime(Config):
         check_bindings(self.actors, self.actors, "actors")
         check_bindings(self.entry, self.actors, "entry")
         self.entry.validate_actors(self.actors)
-        if unknown := set(self.sharded) - self.actors.keys():
+        if set(self.sharded) & self.meshes.keys():
+            raise ValueError("Use one mesh declaration per actor")
+        if unknown := (set(self.sharded) | self.meshes.keys()) - self.actors.keys():
             raise ValueError(f"Unknown sharded actors {sorted(unknown)}")
         for name, placement in self.placements.items():
             missing = placement.root.keys() - self.actors.keys()
@@ -131,18 +140,58 @@ class Runtime(Config):
         finally:
             self._busy -= 1
 
+    def _layout(self, rules: dict[str, str | Target]) -> dict[str, Target]:
+        world = self.world
+        result = {}
+        for name, rule in rules.items():
+            topology = world.topology.get(name)
+            if isinstance(rule, Target):
+                world.validate(rule.ranks)
+                target = rule
+            else:
+                ranks = (
+                    topology.ranks
+                    if topology
+                    else tuple(i for i in world.ranks if i not in world.cpu_ranks)
+                )
+                target = Target(use=rule, ranks=ranks or world.ranks)
+            if topology:
+                active = set(target.ranks)
+                if not active.issubset(topology.ranks) or any(
+                    active.intersection(replica) and not active.issuperset(replica)
+                    for replica in topology.replicas
+                ):
+                    raise ValueError(
+                        f"Placement of {name!r} must select complete replicas in {topology.replicas}"
+                    )
+            result[name] = target
+        return result
+
     def _apply(self, placement: str | None) -> None:
         self._placement = placement
-        self._targets = (
-            self.placements[placement].root
-            if placement is not None
-            else dict.fromkeys(self.actors, "default")
+        self._targets = self._layouts[placement]
+        self.shard.configure(
+            {
+                replica
+                for name, topology in self.world.topology.items()
+                if name in self._targets
+                for replica in topology.replicas
+                if len(replica) > 1 and replica[0] in self._targets[name].ranks
+            }
         )
         target = {}
-        for name, rule in self._targets.items():
-            if isinstance(rule, str):
-                target[name] = rule
-            elif self.world.rank in rule.ranks:
+        for name, rule in self._layouts[placement].items():
+            topology = self.world.topology.get(name)
+            if (
+                topology
+                and name not in self._initialized
+                and rule.ranks != topology.ranks
+            ):
+                raise ValueError(
+                    f"First load of {name!r} requires the full mesh {topology.ranks} for collective initialization"
+                )
+            self._initialized.add(name)
+            if self.world.rank in rule.ranks:
                 target[name] = rule.use
         # Lifecycle changes happen on the device thread, after already-launched work.
         for name in self._ready:
@@ -163,19 +212,33 @@ class Runtime(Config):
             actor.wake(use)
         self._ready = target.copy()
 
-    async def boundary(self, label: str) -> None:
-        # While waiting for other entries we may still be serving their requests.
+    async def boundary(self, action: str, name: str | None = None) -> None:
+        # Waiting entries and passive workers keep serving the previous placement.
         await self.peers.drain()
-        await self.world.agree(label)
+        await self.world.agree((action, name))
         if self._busy or self._switching:
             raise RuntimeError("Join active actor calls before switching placements")
+
+    async def worker(self) -> None:
+        while True:
+            action, name = await self.world.agree(None)
+            if action == "exit" or action == "phase failed":
+                return
+            if action == "switch":
+                await self._switch(name)
 
     async def switch(self, name: str | None) -> None:
         if name is not None and name not in self.placements:
             raise ValueError(f"Unknown placement {name!r}")
-        await self.boundary(f"switch {name!r}")
+        await self.boundary("switch", name)
+        await self._switch(name)
+
+    async def _switch(self, name: str | None) -> None:
         self._switching = True
-        await self.queue.submit(self._apply, name)
+        if self._queue is None:
+            self._apply(name)
+        else:
+            await self.queue.submit(self._apply, name)
         self._switching = False
         await self.world.barrier()
 
@@ -191,7 +254,7 @@ class Runtime(Config):
         except BaseException as error:
             if self.world.size > 1:
                 try:
-                    await self.world.agree("phase failed")
+                    await self.world.agree(("phase failed", None))
                 except RuntimeError as peer_error:
                     error.add_note(str(peer_error))
             raise
@@ -201,12 +264,33 @@ class Runtime(Config):
             await self.switch(previous)
 
     async def invoke(self, name: str, method: str, /, *args: Any, **kwargs: Any) -> Any:
-        """Local receiver for a call addressed by actor and exported method."""
+        """Invoke an exported method with the usual placement policy."""
+        dest = self.destination(self.actors[name])
+        return await self.invoke_on(dest, name, method, *args, **kwargs)
+
+    async def invoke_on(
+        self, rank: int, name: str, method: str, /, *args: Any, **kwargs: Any
+    ) -> Any:
         actor = self.actors[name]
         fn = getattr(type(actor), method, None)
-        if fn is None or not getattr(fn, "__fc2_rpc__", False):
+        if not hasattr(fn, "__fc2_rpc__"):
             raise ValueError(f"{name}.{method} is not an exported actor coroutine")
-        return await fn(actor, *args, **kwargs)
+        if name not in self._targets or rank not in self._targets[name].ranks:
+            raise ValueError(f"{name} is not active on rank {rank}")
+        return await dispatch(rank, actor, actor, fn, args, kwargs)
+
+    async def broadcast(
+        self, name: str, method: str, /, *args: Any, **kwargs: Any
+    ) -> dict[int, Any]:
+        """Issue one RPC per active rank. A failed call cannot roll back peer mutations."""
+        async with asyncio.TaskGroup() as tasks:
+            calls = {
+                rank: tasks.create_task(
+                    self.invoke_on(rank, name, method, *args, **kwargs)
+                )
+                for rank in self._targets[name].ranks
+            }
+        return {rank: task.result() for rank, task in calls.items()}
 
     def _close(self) -> None:
         with ExitStack() as stack:
@@ -227,25 +311,30 @@ class Runtime(Config):
         kind = self.device
         if kind == "auto":
             kind = "cuda" if torch.cuda.is_available() else "cpu"
-        self._world = World(kind)
+
+        meshes = dict(self.meshes)
+        for name in self.sharded:
+            meshes[name] = Mesh(shard=int(os.environ.get("WORLD_SIZE", "1")))
+        self._world = World(kind, self.cpu_ranks, self.entry_ranks, meshes)
         self._peers = Peers()
         self._shard = Shard()
-        for placement in self.placements.values():
-            for name, target in placement.root.items():
-                if isinstance(target, Target):
-                    ranks = set(target.ranks)
-                    if not ranks.issubset(range(self.world.size)) or len(ranks) != len(
-                        target.ranks
-                    ):
-                        raise ValueError(f"Invalid ranks for {name}: {target.ranks}")
-                    if name in self.sharded and len(ranks) != self.world.size:
-                        raise ValueError(f"Sharded actor {name} needs all ranks")
+        self._layouts = {
+            name: self._layout(p.root) for name, p in self.placements.items()
+        }
+        self._layouts[None] = self._layout(dict.fromkeys(self.actors, "default"))
         token = _current.set(self)
         try:
             self.world.open()
-            self._queue = DeviceQueue(self.world.device, self.batch_wait_seconds)
+            if self.world.device.type == "cuda" or any(
+                self.world.rank in target.ranks
+                for layout in self._layouts.values()
+                for target in layout.values()
+            ):
+                self._queue = DeviceQueue(self.world.device, self.batch_wait_seconds)
             try:
                 self._apply(self.initial)
+                if self._queue is None:
+                    return asyncio.run(self.peers.serve())
                 return self.queue.run(self.peers.serve())
             finally:
                 self._close()
@@ -254,6 +343,7 @@ class Runtime(Config):
             self._cursor.clear()
             self._loaded.clear()
             self._ready.clear()
+            self._initialized.clear()
             self._switching = False
             self._queue = None
             _current.reset(token)

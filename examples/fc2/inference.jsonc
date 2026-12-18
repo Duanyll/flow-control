@@ -1,0 +1,32 @@
+{
+  "$schema": "../../schema/fc2.schema.json",
+  // One CPU client, two GPUs sharing the DiT. Launch three torchrun ranks.
+  "cpu_ranks": [0],
+  "entry_ranks": [0],
+  "actors": {
+    "t5": "t5", "clip": "clip", "vae": "flux1_vae",
+    "policy": {"type": "flux1", "seed_checkpoint": "runs/fc2/inference-seed"}
+  },
+  "meshes": {"policy": {"ranks": [1, 2], "shard": 2}},
+  "initial": "render",
+  "placements": {
+    "render": {
+      "t5": {"ranks": [1]}, "clip": {"ranks": [1]},
+      "vae": {"ranks": [2]}, "policy": "sample"
+    }
+  },
+  "entry": {
+    "type": "inference",
+    "data": {
+      "type": "inline",
+      "rows": [
+        {"prompt": "A golden retriever in a wildflower meadow at sunset", "image_size": [512,512]},
+        {"prompt": "A porcelain mug on a wooden windowsill in morning light", "image_size": [512,512]}
+      ]
+    },
+    "processor": {"task": "t2i", "preset": "flux1"},
+    "sampling": {"dit": "policy", "sampler": {"type": "grid", "steps": 20, "shift": "linear"}},
+    "concurrency": 2,
+    "output": "runs/fc2/images"
+  }
+}

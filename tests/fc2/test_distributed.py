@@ -4,6 +4,7 @@ import asyncio
 import os
 import socket
 
+import pytest
 import torch
 import torch.distributed as dist
 from torch import Tensor
@@ -23,12 +24,21 @@ from flow_control.fc2.runtime import (
 
 
 class Worker(Actor):
+    _total: int = 0
+
+    @rpc
+    async def add(self, n: int) -> int:
+        self._total += n
+        return self._total
+
     @op.batch(limit=2, sharded=True)
     def apply(self, key: int, xs: list[int]) -> list[int]:
         # A peer may have reached the placement boundary without a local request.
         value = torch.tensor([key, len(xs)])
-        dist.all_reduce(value)
+        dist.all_reduce(value, group=self.shard_group)
         assert value.tolist()[0] == key * 2 and value[1] > 0
+        if key < 0 and not xs:
+            raise ValueError("empty peer failed")
         return [key * x for x in xs]
 
 
@@ -55,6 +65,10 @@ class Exercise(Entry):
                 result = await self.remote.run(torch.arange(2))
                 assert torch.equal(result["a"], result["b"])
                 assert result["a"].tolist() == [7, 8]
+                assert await rt.invoke_on(1, "policy", "add", 1) == 1
+                assert await rt.broadcast("policy", "add", 2) == {0: 2, 1: 3}
+                with pytest.raises(RuntimeError, match="empty peer failed"):
+                    await worker.apply(-1, 2)
                 assert await worker.apply(3, 2) == 6
         keys = [1, 2, 1, 2] * 5
         if rt.world.rank:
@@ -73,18 +87,20 @@ def _run(rank: int, port: int) -> None:
         MASTER_ADDR="127.0.0.1",
         MASTER_PORT=str(port),
     )
-    runtime = Runtime(
-        device="cpu",
-        actors={"policy": Worker(), "remote": Worker()},
-        entry=Exercise(),
-        sharded=("policy",),
-        initial="train",
-        placements={
-            "train": {"policy": "train"},
-            "draw": {"policy": "sample", "remote": {"ranks": [1]}},
-        },
-    )
-    runtime.run()
+    # Repeat with rank 1 entirely driven by rank 0.
+    for entries in (None, (0,)):
+        Runtime(
+            entry_ranks=entries,
+            device="cpu",
+            actors={"policy": Worker(), "remote": Worker()},
+            entry=Exercise(),
+            sharded=("policy",),
+            initial="train",
+            placements={
+                "train": {"policy": "train"},
+                "draw": {"policy": "sample", "remote": {"ranks": [1]}},
+            },
+        ).run()
 
 
 def test_one_sided_sampling_and_interleaved_shard_keys() -> None:

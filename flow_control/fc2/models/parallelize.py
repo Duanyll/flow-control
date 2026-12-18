@@ -9,7 +9,7 @@ import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
-from torch.distributed.fsdp import fully_shard
+from torch.distributed.fsdp import FSDPModule, fully_shard
 
 
 def ensure_seed(
@@ -60,3 +60,9 @@ def shard(
     if state["signature"] != signature:
         raise ValueError(f"Seed {path} does not match this model and its variants")
     model.load_state_dict(state["model"], strict=True)
+    if any(model.get_submodule("variants").children()):
+        # An independent copy can be the first branch called. FSDP2 otherwise
+        # lazily marks that child as root, then fails on the first base call.
+        # unshard() initializes a parameter group but does not discover roots.
+        assert isinstance(model, FSDPModule)
+        model._get_fsdp_state()._lazy_init()

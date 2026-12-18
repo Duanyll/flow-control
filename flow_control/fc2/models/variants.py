@@ -15,6 +15,7 @@ from torch.utils.checkpoint import checkpoint
 from flow_control.fc2.runtime import Actor, Config, op
 from flow_control.utils.registry import Registry, RegistryUnion
 
+from .loader import ModelLoader
 from .slots import LoRAVariant, SlotTargets, Targets
 
 
@@ -54,6 +55,15 @@ class LinearRampWarmup(BaseWarmup):
         return min(target, max(int(count) - self.flat_steps, 0) * self.ramp_rate)
 
 
+class FullVariant(Config):
+    """Load separate weights, or clone a full module when no loader is supplied."""
+
+    type: Literal["full"] = "full"
+    loader: ModelLoader | None = None
+    of: str = "base"
+    trainable: bool = False
+
+
 class EmaVariant(Config):
     type: Literal["ema"] = "ema"
     of: str = "default"
@@ -68,7 +78,7 @@ class AliasVariant(Config):
 
 
 Variant = Annotated[
-    LoRAVariant | EmaVariant | AliasVariant, Field(discriminator="type")
+    LoRAVariant | FullVariant | EmaVariant | AliasVariant, Field(discriminator="type")
 ]
 
 
@@ -159,6 +169,20 @@ class VariantsMixin(Actor):
             )
         return self._resolved[name]
 
+    def origin(self, name: str) -> str:
+        """Find the original loader through aliases, clones, LoRA and EMA."""
+        name = self.resolve(name)
+        while name != "base":
+            variant = self.variants[name]
+            if isinstance(variant, FullVariant) and variant.loader is not None:
+                break
+            name = self.resolve(variant.of)
+        return name
+
+    @property
+    def active_variant(self) -> str:
+        return self._active.get()
+
     @contextmanager
     def use_variant(self, name: str) -> Generator[None]:
         token = self._active.set(self.resolve(name))
@@ -201,6 +225,20 @@ class VariantsMixin(Actor):
             return copies[active]
         return self.model
 
+    @abstractmethod
+    def build_model(self, loader: ModelLoader, meta: bool) -> nn.Module:
+        """Materialize one weight source or construct its meta-device skeleton."""
+
+    def _full_model(self, name: str, variant: FullVariant, meta: bool) -> nn.Module:
+        if variant.loader is not None:
+            return self.build_model(variant.loader, meta)
+        source = self.resolve(variant.of)
+        if source == "base":
+            return copy.deepcopy(self.model)
+        if source not in self.weights.full:
+            raise ValueError(f"Full variant {name!r} cannot clone LoRA {source!r}")
+        return copy.deepcopy(self.weights.full[source])
+
     def install_variants(self, model: nn.Module, meta: bool) -> None:
         weights = self._weights = _ModelWeights(model)
         # The resolver inserts sources before dependents, preserving declaration
@@ -211,7 +249,7 @@ class VariantsMixin(Actor):
             if target == name and name != "base"
         }
 
-        # Build full EMA copies before adding any LoRA modules to the base.
+        # Clone entire models before attaching any LoRA or EMA modules to the base.
         extras: dict[str, Sequence[str]] = {}
         for name, variant in ordered.items():
             if isinstance(variant, LoRAVariant):
@@ -220,6 +258,9 @@ class VariantsMixin(Actor):
                     if variant.extra_trainable is None
                     else variant.extra_trainable
                 )
+            elif isinstance(variant, FullVariant):
+                full = self._full_model(name, variant, meta)
+                weights.full[name] = full.requires_grad_(variant.trainable)
             elif isinstance(variant, EmaVariant):
                 source = self.resolve(variant.of)
                 if source == "base" or source in weights.full:
@@ -233,27 +274,32 @@ class VariantsMixin(Actor):
                 weights.counts.register_buffer(name, count)
 
         if extras:
-            layers = SlotTargets(model, self._active, extras)
-            for name, variant in ordered.items():
-                if isinstance(variant, LoRAVariant):
-                    targets = (
-                        self.lora_target_modules
-                        if variant.target_modules is None
-                        else variant.target_modules
-                    )
-                    weights.slots[name] = layers.install(
-                        name, variant, targets, self.lora_exclude_modules, meta
-                    )
-                elif isinstance(variant, EmaVariant) and name not in weights.full:
-                    source = self.resolve(variant.of)
-                    weights.slots[name] = weights.slots[source]
-                    for holder in weights.slots[name]:
-                        holder[name] = (
-                            copy.deepcopy(holder[source]).float().requires_grad_(False)
-                        )
+            self._install_slots(ordered, SlotTargets(model, self._active, extras), meta)
 
         model.add_module("variants", weights.full)
         model.add_module("variant_counts", weights.counts)
+
+    def _install_slots(
+        self, ordered: dict[str, Variant], layers: SlotTargets, meta: bool
+    ) -> None:
+        weights = self.weights
+        for name, variant in ordered.items():
+            if isinstance(variant, LoRAVariant):
+                targets = (
+                    self.lora_target_modules
+                    if variant.target_modules is None
+                    else variant.target_modules
+                )
+                weights.slots[name] = layers.install(
+                    name, variant, targets, self.lora_exclude_modules, meta
+                )
+            elif isinstance(variant, EmaVariant) and name not in weights.full:
+                source = self.resolve(variant.of)
+                weights.slots[name] = weights.slots[source]
+                for holder in weights.slots[name]:
+                    holder[name] = (
+                        copy.deepcopy(holder[source]).float().requires_grad_(False)
+                    )
 
     def variant_config(self) -> dict[str, Any]:
         """Fields that determine the initialized weights and their state layout."""

@@ -3,11 +3,19 @@
 from typing import Any, Literal
 
 import torch
-from pydantic import NonNegativeFloat, PositiveFloat, PrivateAttr
+from pydantic import NonNegativeFloat, PositiveFloat, PositiveInt, PrivateAttr
 from torch import Tensor, nn
+from torch.distributed.checkpoint.state_dict import (
+    StateDictOptions,
+    get_optimizer_state_dict,
+    set_model_state_dict,
+    set_optimizer_state_dict,
+)
+from torch.distributed.fsdp import FSDPModule
 from torch.optim.lr_scheduler import ExponentialLR
+from torch.utils.hooks import RemovableHandle
 
-from flow_control.fc2.runtime import Config, op
+from flow_control.fc2.runtime import Config, current, op
 from flow_control.utils.tensor import deep_apply_tensor_fn
 from flow_control.utils.types import TorchDType
 
@@ -29,12 +37,19 @@ class Learning(Config):
     clip_grad_norm: NonNegativeFloat = 1.0
     lr_decay: PositiveFloat = 1.0
     gradient_checkpointing: bool = True
+    grad_forwards_per_backward: PositiveInt | None = None
+    """Declare a fixed number of grad forwards to overlap FSDP reduction with
+    the last backward. Replicas must also reach the same trainable parameters
+    in compatible order. By default reduce once after all backwards."""
     seed: int = 0
 
 
 def _snapshot(state: dict[str, Any]) -> dict[str, Any]:
     """A checkpoint can outlive the next update even when training on CPU."""
     return deep_apply_tensor_fn(state, lambda t: t.detach().to("cpu", copy=True))
+
+
+_OPTIMIZER_OPTIONS = StateDictOptions(ignore_frozen_params=True, strict=False)
 
 
 class LearnableMixin(VariantsMixin):
@@ -44,6 +59,18 @@ class LearnableMixin(VariantsMixin):
     _trainable: dict[str, nn.Parameter] = PrivateAttr(default_factory=dict)
     _parked: dict[str, Any] | None = PrivateAttr(default=None)
     _tail: Tensor | None = PrivateAttr(default=None)
+    _grad_forwards: int = PrivateAttr(default=0)
+    _count_hooks: list[RemovableHandle] = PrivateAttr(default_factory=list)
+
+    def check_training_mesh(self) -> None:
+        world = current().world
+        topology = world.topology.get(self.name)
+        if topology is None and world.entries.size == 1:
+            return
+        if topology is None or topology.ranks != world.entries.ranks:
+            raise ValueError(
+                f"Training actor {self.name!r} must have a mesh matching entry ranks {world.entries.ranks}"
+            )
 
     def _enable_training(self, model: nn.Module) -> None:
         """Build after placement. A device move can replace Parameter objects."""
@@ -59,8 +86,23 @@ class LearnableMixin(VariantsMixin):
         if self._parked is not None:
             self._load_optimizer(self._parked)
             self._parked = None
+        if self.learn.grad_forwards_per_backward is not None:
+            for root in (self.weights.base, *self.weights.full.values()):
+                self._count_hooks.append(root.register_forward_pre_hook(self._count))
+        elif isinstance(model, FSDPModule):
+            model.set_manual_backward_finalization(True)
+            model.set_requires_gradient_sync(False)
+
+    def _count(self, module: nn.Module, args: tuple[Any, ...]) -> None:
+        # Whole-model forwards include padding and exclude block recomputations.
+        if torch.is_grad_enabled():
+            self._grad_forwards += 1
 
     def _release_training(self) -> None:
+        for hook in self._count_hooks:
+            hook.remove()
+        self._count_hooks.clear()
+        self._grad_forwards = 0
         self._trainable = {}
         self._optimizer = None
         self._scheduler = None
@@ -88,7 +130,19 @@ class LearnableMixin(VariantsMixin):
         self._scheduler.load_state_dict(state["scheduler"])
 
     @op
-    def backward(self, loss: Tensor) -> None:
+    def backward(self, loss: Tensor, *, sync: bool = True) -> None:
+        assert self.learn is not None
+        declared = self.learn.grad_forwards_per_backward
+        if declared is not None:
+            observed, self._grad_forwards = self._grad_forwards, 0
+            if declared != observed:
+                raise RuntimeError(
+                    f"Actor {self.name!r} declared grad_forwards_per_backward={declared} "
+                    f"but ran {observed} grad forwards. Check shape splits and "
+                    "micro_batch_size, or omit the declaration for variable counts."
+                )
+            if isinstance(self.model, FSDPModule):
+                self.model.set_requires_gradient_sync(sync)
         # Empty shard participants still own zero-contribution forwards.
         if self._tail is not None:
             loss = loss + self._tail
@@ -104,6 +158,15 @@ class LearnableMixin(VariantsMixin):
             raise RuntimeError(
                 "Training needs 'learn' and a resident training optimizer"
             )
+        if (
+            isinstance(self.model, FSDPModule)
+            and self.learn.grad_forwards_per_backward is None
+        ):
+            # One reduction per unit in model order, even when replicas split
+            # their local rows into different numbers of physical forwards.
+            self.model.set_requires_gradient_sync(True)
+            self.model.finalize_backward()
+            self.model.set_requires_gradient_sync(False)
         if self.learn.clip_grad_norm:
             nn.utils.clip_grad_norm_(
                 self._trainable.values(), self.learn.clip_grad_norm
@@ -112,6 +175,28 @@ class LearnableMixin(VariantsMixin):
         self.update_variants("step")
         self._scheduler.step()
         self._optimizer.zero_grad(set_to_none=True)
+
+    def state_dict(self) -> dict[str, Any]:
+        """Device-thread DCP state. Preserve DTensor layouts and optimizer FQNs."""
+        assert self._optimizer is not None and self._scheduler is not None
+        return {
+            "parameters": self.checkpoint_weights(),
+            "optimizer": get_optimizer_state_dict(
+                self.model, self._optimizer, options=_OPTIMIZER_OPTIONS
+            ),
+            "scheduler": self._scheduler.state_dict(),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Restore mutable weights, including frozen EMA copies, and optimizer state."""
+        assert self._optimizer is not None and self._scheduler is not None
+        set_model_state_dict(
+            self.model, state["parameters"], options=StateDictOptions(strict=False)
+        )
+        set_optimizer_state_dict(
+            self.model, self._optimizer, state["optimizer"], options=_OPTIMIZER_OPTIONS
+        )
+        self._scheduler.load_state_dict(state["scheduler"])
 
     @op
     def training_state(self) -> dict[str, Any]:

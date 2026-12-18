@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, get_args
 
 import torch
+import torch.distributed as dist
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -69,8 +70,20 @@ class Actor(Config, revalidate_instances="always"):
 
     @property
     def mesh(self) -> DeviceMesh | None:
-        rt = current()
-        return rt.world.mesh if self.name in rt.sharded else None
+        topology = current().world.topology.get(self.name)
+        return topology.mesh if topology else None
+
+    @property
+    def mesh_group(self) -> dist.ProcessGroup | None:
+        topology = current().world.topology.get(self.name)
+        return topology.control if topology else None
+
+    @property
+    def shard_group(self) -> dist.ProcessGroup | None:
+        mesh = self.mesh
+        return (
+            mesh.get_group("shard") if mesh is not None and mesh.size(-1) > 1 else None
+        )
 
     def load(self) -> None: ...
     def sleep(self) -> None: ...

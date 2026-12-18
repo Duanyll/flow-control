@@ -1,4 +1,4 @@
-"""FC2 FLUX.1 checks with local, randomly initialized diffusers weights."""
+"""FC2 model checks with local, randomly initialized diffusers weights."""
 
 import asyncio
 from pathlib import Path
@@ -11,13 +11,20 @@ from flow_control.fc2.models import (
     DiT,
     EmaVariant,
     Flux1DiT,
+    FullVariant,
+    Ideogram4DiT,
     Learning,
     LoRAVariant,
     ModelLoader,
     Sampling,
 )
 from flow_control.fc2.runtime import ActorName, Binding, Entry, Row, Runtime, switch
-from flow_control.fc2.samplers import GridSampler
+from flow_control.fc2.samplers import (
+    CfgPrediction,
+    EulerTransition,
+    GridSampler,
+    ModelPrediction,
+)
 
 
 def write_tiny_flux(path: Path) -> None:
@@ -122,6 +129,51 @@ class _FluxRun(Entry):
         return reference["optimizer"]["state"]
 
 
+class _AsymmetricRun(Entry):
+    policy: ActorName[DiT] = Binding("policy", DiT)
+
+    async def main(self) -> None:
+        actor = self.policy.get()
+        row = Row(
+            image_size=(32, 32),
+            noisy_latents=torch.ones(1, 4, 64),
+            prompt_embeds=torch.ones(1, 3, 16),
+            sigma=1.0,
+        )
+        # First call the independently loaded branch through an alias to its
+        # clone's EMA. The source determines the image-only input convention.
+        assert actor.origin("ref") == "uncond"
+        image = row.without("prompt_embeds")
+        neg = await actor.velocity(image, variant="ref")
+        pos = await actor.velocity(row)
+        assert not torch.equal(pos, neg)
+        cfg = CfgPrediction(
+            scale=3,
+            negative=ModelPrediction(variant="ref"),
+            negative_condition="positive",
+        )
+        sample = Sampling(
+            dit=self.policy,
+            sampler=GridSampler(steps=1, transition=EulerTransition(prediction=cfg)),
+        )
+        output = await Sampling.model_validate_json(sample.model_dump_json())(row)
+        torch.testing.assert_close(
+            output["latents"], row["noisy_latents"] - (neg + 3 * (pos - neg))
+        )
+
+        initial = await actor.training_state()
+        clone = await actor.velocity(image, variant="clone", grad=True)
+        await actor.backward(clone.square().mean())
+        await actor.step()
+        moved = await actor.velocity(image, variant="ref")
+        assert not torch.equal(neg, moved)
+        torch.testing.assert_close(moved, await actor.velocity(image, variant="clone"))
+        torch.testing.assert_close(neg, await actor.velocity(image, variant="uncond"))
+        await actor.restore(initial)
+        torch.testing.assert_close(neg, await actor.velocity(image, variant="ref"))
+        torch.testing.assert_close(neg, await actor.velocity(image, variant="clone"))
+
+
 def test_flux_velocity_and_update_after_sleep(tmp_path: Path) -> None:
     """A FLUX.1 actor must keep Adam moments and parameter identity across uses."""
     write_tiny_flux(tmp_path)
@@ -158,3 +210,33 @@ def test_flux_velocity_and_update_after_sleep(tmp_path: Path) -> None:
     torch.testing.assert_close(run(True), run(False), rtol=0, atol=0)
     # FP32 cloned layers and their EMA receive BF16 activations from the base.
     run(True, torch.bfloat16)
+
+    from diffusers import Ideogram4Transformer2DModel
+
+    def write_branch(name: str) -> ModelLoader:
+        path = tmp_path / name
+        Ideogram4Transformer2DModel(
+            in_channels=64,
+            num_layers=1,
+            attention_head_dim=16,
+            num_attention_heads=2,
+            intermediate_size=64,
+            adaln_dim=16,
+            llm_features_dim=16,
+            mrope_section=(2, 1, 1),
+        ).save_pretrained(path)
+        return ModelLoader(pretrained_model_id=str(path), dtype=torch.float32)
+
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(31)
+        policy = Ideogram4DiT(
+            loader=write_branch("cond"),
+            variants={
+                "uncond": FullVariant(loader=write_branch("image")),
+                "clone": FullVariant(of="uncond", trainable=True),
+                "ref": AliasVariant(of="ema"),
+                "ema": EmaVariant(of="clone", decay=0),
+            },
+            learn=Learning(),
+        )
+    Runtime(actors={"policy": policy}, entry=_AsymmetricRun(), device="cpu").run()

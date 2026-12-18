@@ -2,9 +2,6 @@
 
 import asyncio
 import hashlib
-import math
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
 from functools import partial
 from typing import Literal
 
@@ -13,20 +10,11 @@ from pydantic import Field
 from torch import Tensor
 
 from flow_control.fc2.models import DiT
-from flow_control.fc2.runtime import ActorName, Config, Row, current, host, upload
+from flow_control.fc2.runtime import ActorName, Config, Row, upload
 from flow_control.fc2.samplers import ModelPrediction, Prediction
 
+from .update import Update, optimize
 from .weighting import LogitNormalTimestep, LossWeighting, UniformLossWeighting
-
-
-@dataclass(frozen=True)
-class Update:
-    """The local share of one optimizer update, including empty microbatches."""
-
-    rows: AsyncIterator[list[Row]]
-    seed: int
-    epoch: int
-    loss_scale: float
 
 
 class SFT(Config):
@@ -96,24 +84,4 @@ class SFT(Config):
 
     async def update(self, batch: Update) -> float:
         model = self.dit.get()
-        world = current().world
-        zero = torch.zeros((), device=model.device, dtype=torch.float32)
-        total = zero
-        async for rows in batch.rows:
-            loss = (
-                await self._loss_sum(model, rows, batch) * batch.loss_scale
-                if rows
-                else zero
-            )
-            total = total + loss.detach()
-            # An empty rank must keep serving its peers' sharded forward calls
-            # before backward consumes the graphs from this microbatch.
-            await world.barrier()
-            await model.backward(loss)
-        value = await world.mean(float(await host(total)))
-        if not math.isfinite(value):
-            raise FloatingPointError(
-                f"Non-finite train/loss {value} before optimizer step"
-            )
-        await model.step()
-        return value
+        return await optimize(model, batch, partial(self._loss_sum, model, batch=batch))

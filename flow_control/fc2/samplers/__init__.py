@@ -3,8 +3,9 @@
 import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Coroutine
+from functools import partial
 from itertools import pairwise
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Protocol
 
 from pydantic import Field, PositiveInt, SerializeAsAny
 from torch import Tensor
@@ -15,6 +16,12 @@ from flow_control.utils.registry import Registry, RegistryUnion
 from .shift import ConstantShift, Shift
 
 type Predict = Callable[[Row], Coroutine[Any, Any, Tensor]]
+
+
+class Velocity(Protocol):
+    """The caller supplies a default variant. Individual leaves can override it."""
+
+    async def __call__(self, row: Row, /, *, variant: str = ...) -> Tensor: ...
 
 
 class Program(Config, ABC):
@@ -31,7 +38,7 @@ class Program(Config, ABC):
         return keys
 
     @abstractmethod
-    def start(self, velocity: Predict) -> Predict:
+    def start(self, velocity: Velocity) -> Predict:
         """Bind a model call and create fresh state for this trajectory."""
 
 
@@ -51,9 +58,12 @@ Prediction = SerializeAsAny[
 @prediction_registry.register("model")
 class ModelPrediction(BasePrediction):
     type: Literal["model"] = "model"
+    variant: str | None = None
 
-    def start(self, velocity: Predict) -> Predict:
-        return velocity
+    def start(self, velocity: Velocity) -> Predict:
+        if self.variant is None:
+            return velocity
+        return partial(velocity, variant=self.variant)
 
 
 @prediction_registry.register("cfg")
@@ -73,7 +83,7 @@ class CfgPrediction(BasePrediction):
             fields.add("negative")
         return fields
 
-    def start(self, velocity: Predict) -> Predict:
+    def start(self, velocity: Velocity) -> Predict:
         pos = self.prediction.start(velocity)
         if self.scale == 1:
             return pos
@@ -102,7 +112,7 @@ class MomentumPrediction(BasePrediction):
     alpha: float
     beta: float = Field(ge=0, le=1)
 
-    def start(self, velocity: Predict) -> Predict:
+    def start(self, velocity: Velocity) -> Predict:
         child = self.prediction.start(velocity)
         previous: Tensor | None = None
 
@@ -131,7 +141,7 @@ class EulerTransition(BaseTransition):
     type: Literal["euler"] = "euler"
     prediction: Prediction = ModelPrediction()
 
-    def start(self, velocity: Predict) -> Predict:
+    def start(self, velocity: Velocity) -> Predict:
         predict = self.prediction.start(velocity)
 
         async def step(row: Row) -> Tensor:
@@ -164,15 +174,18 @@ class GridSampler(BaseSampler):
     def extra_inputs(self) -> set[str]:
         return super().extra_inputs | {"model_image_size"}
 
-    def start(self, velocity: Predict) -> Predict:
+    def start(self, velocity: Velocity) -> Predict:
         step = self.transition.start(velocity)
 
         async def sample(row: Row) -> Tensor:
-            x = row["noisy_latents"]
-            for sigma, end in pairwise(self.shift.sigmas(row, self.steps)):
-                x = await step(
-                    row | {"noisy_latents": x, "sigma": sigma, "sigma_next": end}
-                )
-            return x
+            return await self.integrate(row, step)
 
         return sample
+
+    async def integrate(self, row: Row, step: Predict) -> Tensor:
+        x = row["noisy_latents"]
+        for sigma, end in pairwise(self.shift.sigmas(row, self.steps)):
+            x = await step(
+                row | {"noisy_latents": x, "sigma": sigma, "sigma_next": end}
+            )
+        return x

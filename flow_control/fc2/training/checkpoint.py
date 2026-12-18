@@ -3,7 +3,10 @@
 import asyncio
 import json
 import tempfile
+import time
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from concurrent.futures import Future
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -11,12 +14,6 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from pydantic import PositiveFloat
-from torch.distributed.checkpoint.state_dict import (
-    StateDictOptions,
-    get_optimizer_state_dict,
-    set_model_state_dict,
-    set_optimizer_state_dict,
-)
 from torch.distributed.checkpoint.storage import WriteResult
 
 from flow_control.fc2.models import LearnableMixin
@@ -34,7 +31,7 @@ class Checkpoint(Config):
     resume: bool = False
 
     def check_path(self) -> None:
-        if self.path.suffix == ".pt" and current().world.size > 1:
+        if self.path.suffix == ".pt" and current().world.entries.size > 1:
             raise ValueError(
                 "Sharded training requires a checkpoint directory instead of a .pt file"
             )
@@ -69,6 +66,37 @@ class Checkpoint(Config):
         return state["step"]
 
 
+@asynccontextmanager
+async def saves(
+    checkpoint: Checkpoint | None,
+    model: LearnableMixin,
+    plan: dict[str, int],
+    target: int,
+) -> AsyncGenerator[Callable[[int], Awaitable[None]]]:
+    """Save completed updates on the leader's clock. Keep one upload in flight."""
+    last = time.monotonic()
+    pending = None
+
+    async def save(step: int) -> None:
+        nonlocal pending, last
+        if checkpoint is None:
+            return
+        if step != target and not await current().world.entries.broadcast(
+            time.monotonic() - last >= checkpoint.seconds
+        ):
+            return
+        if pending is not None:
+            await asyncio.shield(pending)
+        pending = await checkpoint.save(model, plan, step)
+        last = time.monotonic()
+
+    try:
+        yield save
+    finally:
+        if pending is not None:
+            await pending
+
+
 def _check_plan(path: Path, state: dict[str, Any], expected: dict[str, Any]) -> None:
     for key, value in expected.items():
         if state[key] != value:
@@ -95,7 +123,7 @@ def _manifest(root: Path, *, reserve: bool = False) -> dict[str, Any]:
     """All ranks must use the same slot even when filesystem metadata is cached."""
     world = current().world
     header: dict[str, Any] = {}
-    if world.rank == 0:
+    if world.entries.rank == 0:
         try:
             path = root / "latest.json"
             if path.exists():
@@ -106,9 +134,9 @@ def _manifest(root: Path, *, reserve: bool = False) -> dict[str, Any]:
                 header = {"slot": _reserve(root, header.get("slot"))}
         except (OSError, ValueError) as error:
             header = {"error": str(error)}
-    if world.size > 1:
+    if world.entries.size > 1:
         message = [header]
-        dist.broadcast_object_list(message, group=world.checkpoint_group)
+        dist.broadcast_object_list(message, group=world.checkpoint_group, group_src=0)
         header = message[0]
     if "error" in header:
         raise RuntimeError(
@@ -135,22 +163,6 @@ class _Writer(dcp.FileSystemWriter):
         logger.info("Saved step %d to %s", self.header["step"], self.root)
 
 
-_OPTIONS = StateDictOptions(ignore_frozen_params=True, strict=False)
-
-
-def _state(model: LearnableMixin) -> dict[str, Any]:
-    # Keep the DTensor layouts and optimizer FQNs. Frozen EMA slots are part
-    # of the resume state even though they have no optimizer moments.
-    assert model._optimizer is not None and model._scheduler is not None
-    return {
-        "parameters": model.checkpoint_weights(),
-        "optimizer": get_optimizer_state_dict(
-            model.model, model._optimizer, options=_OPTIONS
-        ),
-        "scheduler": model._scheduler.state_dict(),
-    }
-
-
 @op
 def _start_dcp(model: LearnableMixin, root: Path, progress: dict[str, int]) -> Future:
     slot = _manifest(root, reserve=True)["slot"]
@@ -161,7 +173,10 @@ def _start_dcp(model: LearnableMixin, root: Path, progress: dict[str, int]) -> F
     # thread. Only the independent upload and its Gloo collectives overlap training.
     group = current().world.checkpoint_group
     result = dcp.async_save(
-        _state(model), storage_writer=writer, process_group=group, no_dist=group is None
+        model.state_dict(),
+        storage_writer=writer,
+        process_group=group,
+        no_dist=group is None,
     )
     assert isinstance(result, Future)
     return result
@@ -174,7 +189,7 @@ def _load_dcp(model: LearnableMixin, root: Path, plan: dict[str, int]) -> int:
         raise FileNotFoundError(f"No completed checkpoint in {root}")
     _check_plan(root, header, {**plan, "variants": model.variant_config()})
     group = current().world.checkpoint_group
-    state = _state(model)
+    state = model.state_dict()
     try:
         dcp.load(
             state,
@@ -184,12 +199,5 @@ def _load_dcp(model: LearnableMixin, root: Path, plan: dict[str, int]) -> int:
         )
     except dcp.CheckpointException as error:
         raise RuntimeError(f"Cannot restore {root}") from error
-    assert model._optimizer is not None and model._scheduler is not None
-    set_model_state_dict(
-        model.model, state["parameters"], options=StateDictOptions(strict=False)
-    )
-    set_optimizer_state_dict(
-        model.model, model._optimizer, state["optimizer"], options=_OPTIONS
-    )
-    model._scheduler.load_state_dict(state["scheduler"])
+    model.load_state_dict(state)
     return header["step"]

@@ -15,9 +15,11 @@ from .operations import op, rpc
 from .row import Row
 from .runtime import Placement, Runtime, switch
 from .stream import for_each
+from .world import Mesh
 
 __all__ = [
     "Actor",
+    "Mesh",
     "ActorName",
     "Binding",
     "Config",

@@ -5,14 +5,16 @@ from __future__ import annotations
 import json
 from abc import abstractmethod
 from functools import partial
+from itertools import groupby
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import torch
+import torch.distributed as dist
 from pydantic import PositiveInt
 from torch import Tensor, nn
 
-from flow_control.fc2.runtime import ActorName, Config, Row, current, op, rpc
+from flow_control.fc2.runtime import ActorName, Config, Row, op, rpc
 from flow_control.fc2.samplers import GridSampler, Sampler
 from flow_control.utils.upcasting import cast_trainable_parameters
 
@@ -27,12 +29,8 @@ class DiT(LearnableMixin):
     micro_batch_size: PositiveInt = 1
     condition_keys: ClassVar[frozenset[str]] = frozenset()
 
-    @abstractmethod
-    def build_model(self, meta: bool) -> nn.Module:
-        """Load the base model or construct its empty meta-device skeleton."""
-
     def _build(self, meta: bool = False) -> nn.Module:
-        model = self.build_model(meta).requires_grad_(self.trainable)
+        model = self.build_model(self.loader, meta).requires_grad_(self.trainable)
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(
                 self.learn.seed if self.learn else 0
@@ -52,7 +50,7 @@ class DiT(LearnableMixin):
             raise ValueError(f"Sharded actor {self.name!r} requires seed_checkpoint")
         # A placement can load this actor while the previous step is still
         # uploading. Seed I/O is synchronous in the placement sequence.
-        group = current().world.control_group
+        group = self.mesh_group
         assert group is not None
         # DCP loads into a caller-provided key set. Keep the entire declaration
         # as one value so a removed slot is detected too.
@@ -100,6 +98,74 @@ class DiT(LearnableMixin):
     @abstractmethod
     def forward_batch(self, rows: list[Row]) -> list[Tensor]:
         """One fp32 velocity per input, in request order. May issue several forwards."""
+
+
+class DenseDiT(DiT):
+    """Group compatible rows into dense tensors and align forwards within a shard."""
+
+    @abstractmethod
+    def model_class(self) -> type[Any]:
+        """Import the concrete diffusers model only when loading this actor."""
+
+    def build_model(self, loader: ModelLoader, meta: bool) -> nn.Module:
+        cls = self.model_class()
+        model = loader.skeleton(cls) if meta else loader.build(cls)
+        if self.learn and self.learn.gradient_checkpointing:
+            model.enable_gradient_checkpointing(self.pinned_checkpoint())
+        return model
+
+    @abstractmethod
+    def _layout(self, row: Row) -> tuple:
+        """Two rows can share a forward when these keys match."""
+
+    @abstractmethod
+    def _padding(self) -> Row:
+        """A minimal valid row for an otherwise idle shard member."""
+
+    @abstractmethod
+    def _predict(self, rows: list[Row], x: Tensor, sigma: Tensor) -> Tensor:
+        """Evaluate one dense batch. Sigma is in fp32, x in the model dtype."""
+
+    def forward_batch(self, rows: list[Row]) -> list[Tensor]:
+        groups = [list(group) for _, group in groupby(rows, key=self._layout)]
+        shard_group = self.shard_group
+        count = len(groups)
+        if shard_group is not None:
+            length = torch.tensor(count, device=self.device)
+            dist.all_reduce(length, op=dist.ReduceOp.MAX, group=shard_group)
+            count = int(length.item())
+        outputs = []
+        dtype = next(self.selected_model.parameters()).dtype
+        for i in range(count):
+            batch = groups[i] if i < len(groups) else [self._padding()]
+            x = _batch(batch, "noisy_latents", dtype)
+            if self._tail is not None and torch.is_grad_enabled():
+                x = x + self._tail.to(dtype)
+            y = self._predict(batch, x, _times(batch, x.device)).float()
+            if shard_group is not None and torch.is_grad_enabled():
+                # Keep every rank's backward in reverse launch order. An empty
+                # sum is zero even if the padding output would have been NaN.
+                self._tail = y[:0].sum()
+            if i < len(groups):
+                outputs.extend(y.split(1))
+        return outputs
+
+
+def _batch(rows: list[Row], key: str, dtype: torch.dtype) -> Tensor:
+    values = [row[key] for row in rows]
+    return (torch.cat(values) if len(values) > 1 else values[0]).to(dtype=dtype)
+
+
+def _times(rows: list[Row], device: torch.device) -> Tensor:
+    times = [row["sigma"] for row in rows]
+    if any(isinstance(t, Tensor) for t in times):
+        return torch.stack(
+            [
+                torch.as_tensor(t, device=device, dtype=torch.float32).reshape(())
+                for t in times
+            ]
+        )
+    return torch.tensor(times, dtype=torch.float32).to(device, non_blocking=True)
 
 
 class Sampling(Config):

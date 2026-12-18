@@ -7,13 +7,20 @@ from pydantic import TypeAdapter
 from torch import Tensor
 
 from flow_control.fc2.runtime import Row
-from flow_control.fc2.samplers import CfgPrediction, MomentumPrediction, Sampler
+from flow_control.fc2.samplers import (
+    CfgPrediction,
+    ModelPrediction,
+    MomentumPrediction,
+    Sampler,
+)
 
 
 def test_current_condition_and_branch_history() -> None:
     # FC1 derived/follow at 9414778 kept the other branch's first embedding.
     # A replacement row should update the point, without losing momentum.
-    async def velocity(row: Row) -> Tensor:
+    async def velocity(row: Row, *, variant: str = "default") -> Tensor:
+        if variant == "uncond":
+            return torch.zeros_like(row["prompt_embeds"])
         return row["prompt_embeds"] * row.get("sigma", 1.0)
 
     async def check() -> None:
@@ -32,6 +39,15 @@ def test_current_condition_and_branch_history() -> None:
         assert await a(row) == -1
         assert await a(other) == 3
         assert await b(other) == 1
+
+        # Ideogram 4 uses different weights on the same row, with no negative prompt.
+        guided = CfgPrediction(
+            scale=2,
+            negative_condition="positive",
+            negative=ModelPrediction(variant="uncond"),
+        )
+        assert "negative" not in guided.extra_inputs
+        assert await guided.start(velocity)(other.without("negative")) == 4
 
         codec = TypeAdapter(Sampler)
         grid = codec.validate_python(

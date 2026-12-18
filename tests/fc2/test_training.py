@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
 import torch
 from torch.distributed.checkpoint.format_utils import dcp_to_torch_save
 
@@ -33,7 +34,13 @@ def _prepare(path: Path) -> None:
 
 
 def _run(
-    path: Path, name: str, *, steps: int, micro_batch: int, resume: bool = False
+    path: Path,
+    name: str,
+    *,
+    steps: int,
+    micro_batch: int,
+    resume: bool = False,
+    declared: int | None = None,
 ) -> tuple[float, dict[str, Any]]:
     checkpoint = path / name
     runtime = Runtime.model_validate(
@@ -59,6 +66,7 @@ def _run(
                     "learn": {
                         "lr_decay": 0.85,
                         "clip_grad_norm": 0,
+                        "grad_forwards_per_backward": declared,
                     },
                 }
             },
@@ -92,12 +100,23 @@ def test_uneven_microbatches_preserve_the_update(tmp_path: Path) -> None:
     """A 2 + 1 split must not double the last row's weight by averaging two means."""
     _prepare(tmp_path)
     full_loss, full = _run(tmp_path, "full.pt", steps=1, micro_batch=3)
-    split_loss, split = _run(tmp_path, "split.pt", steps=1, micro_batch=2)
-    torch.testing.assert_close(full_loss, split_loss, rtol=1e-5, atol=1e-6)
-    # AdamW's first update can hide a gradient scale error. Compare moments.
-    torch.testing.assert_close(
-        full["optimizer"]["state"], split["optimizer"]["state"], rtol=1e-4, atol=1e-7
-    )
+    for micro, declared in ((2, None), (1, 1)):
+        split_loss, split = _run(
+            tmp_path, "split.pt", steps=1, micro_batch=micro, declared=declared
+        )
+        torch.testing.assert_close(full_loss, split_loss, rtol=1e-5, atol=1e-6)
+        # AdamW's first update can hide a gradient scale error. Compare moments.
+        torch.testing.assert_close(
+            full["optimizer"]["state"],
+            split["optimizer"]["state"],
+            rtol=1e-4,
+            atol=1e-7,
+        )
+    # A wrong forward-count promise must fail locally before backward can hang.
+    with pytest.RaisesGroup(
+        pytest.RaisesExc(RuntimeError, match="grad_forwards_per_backward=2")
+    ):
+        _run(tmp_path, "invalid.pt", steps=1, micro_batch=1, declared=2)
 
 
 def test_restart_preserves_next_update_across_epoch(tmp_path: Path) -> None:

@@ -39,7 +39,7 @@ class _Op:
             async def call(actor: A, mode: M, item: I) -> O:
                 rt = current()
                 with rt.call(actor):
-                    if sharded and actor.mesh is not None:
+                    if sharded and actor.shard_group is not None:
                         return await rt.shard.submit(actor, call.__name__, mode, item)
                     key = (actor.name, fn, mode)
                     post = rt.queue.batches.get(key)
@@ -101,39 +101,49 @@ def rpc(
             actor = getattr(obj, on).get() if on else obj
             if not isinstance(actor, Actor):
                 raise TypeError("A program RPC requires on=<actor field>")
-            if inputs is not None:
-                args = getattr(obj, inputs)(*args, **kwargs)
-                kwargs = {}
-            dest = rt.destination(actor)
-            if dest == rt.world.rank:
-                return await execute(actor, obj, method, args, kwargs)
-            payload = None
-            if on:
-                cls = type(obj)
-                payload = (
-                    f"{cls.__module__}.{cls.__qualname__}",
-                    obj.model_dump(mode="json"),
-                )
-            values = map_tensors((args, kwargs), _inference_value)
-            # A cancelled caller cannot retract work already launched on a peer.
-            # Join its reply before an entry can switch the receiving placement.
-            request = asyncio.create_task(
-                rt.peers.request(
-                    dest, "rpc", actor.name, call.__name__, payload, values
-                )
-            )
-            try:
-                result = await asyncio.shield(request)
-            except asyncio.CancelledError:
-                await request
-                raise
-            return map_tensors(result, lambda t: upload(t, rt.world.device))
+            return await dispatch(rt.destination(actor), actor, obj, call, args, kwargs)
 
+        call.__dict__["__fc2_inputs__"] = inputs
         call.__dict__["__fc2_rpc__"] = method
         call.__dict__["__fc2_on__"] = on
         return call
 
     return decorate if fn is None else decorate(fn)
+
+
+async def dispatch(
+    dest: int,
+    actor: Actor,
+    obj: Config,
+    exported: Any,
+    args: tuple,
+    kwargs: dict,
+) -> Any:
+    rt = current()
+    if (inputs := exported.__fc2_inputs__) is not None:
+        args = getattr(obj, inputs)(*args, **kwargs)
+        kwargs = {}
+    if dest == rt.world.rank:
+        return await execute(actor, obj, exported.__fc2_rpc__, args, kwargs)
+    payload = None
+    if obj is not actor:
+        cls = type(obj)
+        payload = (
+            f"{cls.__module__}.{cls.__qualname__}",
+            obj.model_dump(mode="json"),
+        )
+    values = map_tensors((args, kwargs), _inference_value)
+    # A cancelled caller cannot retract work already launched on a peer.
+    # Join its reply before an entry can switch the receiving placement.
+    request = asyncio.create_task(
+        rt.peers.request(dest, "rpc", actor.name, exported.__name__, payload, values)
+    )
+    try:
+        result = await asyncio.shield(request)
+    except asyncio.CancelledError:
+        await request
+        raise
+    return map_tensors(result, lambda t: upload(t, rt.world.device))
 
 
 async def execute(
