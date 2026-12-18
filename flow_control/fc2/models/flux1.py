@@ -108,7 +108,11 @@ class Flux1DiT(DiT):
 
     def _predict(self, rows: list[Row]) -> Tensor:
         model = self.selected_model
-        dtype = self.loader.dtype if model is self.model else torch.float32
+        dtype = self.loader.dtype
+        if model is not self.model:
+            dtype = torch.float32
+        elif self.trainable and self.learn and self.learn.trainable_dtype is not None:
+            dtype = self.learn.trainable_dtype
 
         def batch(field: str) -> Tensor:
             values = [row[field] for row in rows]

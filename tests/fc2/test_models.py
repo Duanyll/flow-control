@@ -77,10 +77,16 @@ class _FluxRun(Entry):
         await update()
         checkpoint = await actor.training_state()
         assert all(
-            ".lora." in key or key == "variant_counts.ema"
+            ".lora." in key or ".clones." in key or key.startswith("variant_counts.")
             for key in checkpoint["parameters"]
         )
         assert checkpoint["parameters"]["variant_counts.ema"].item() == 1
+        # A zero-decay copy declared before its source must see this update.
+        for key, value in checkpoint["parameters"].items():
+            if ".ema_copy." in key:
+                assert torch.equal(
+                    value, checkpoint["parameters"][key.replace(".ema_copy.", ".ema.")]
+                )
         base, ref, policy, ema = await asyncio.gather(
             *(
                 actor.velocity(rows[0], variant=name)
@@ -120,16 +126,21 @@ def test_flux_velocity_and_update_after_sleep(tmp_path: Path) -> None:
     """A FLUX.1 actor must keep Adam moments and parameter identity across uses."""
     write_tiny_flux(tmp_path)
 
-    def run(checkpointing: bool) -> dict[str, Any]:
+    def run(checkpointing: bool, dtype: torch.dtype = torch.float32) -> dict[str, Any]:
         actor = Flux1DiT(
-            loader=ModelLoader(pretrained_model_id=str(tmp_path), dtype=torch.float32),
+            loader=ModelLoader(pretrained_model_id=str(tmp_path), dtype=dtype),
             variants={
-                "default": LoRAVariant(rank=2, alpha=1),
+                "default": LoRAVariant(rank=2, alpha=1, extra_trainable=["x_embedder"]),
                 "other": LoRAVariant(rank=2, alpha=1),
+                "ema_copy": EmaVariant(of="ema", decay=0),
                 "ema": EmaVariant(decay=0.5),
                 "ref": AliasVariant(of="base"),
             },
-            learn=Learning(lr_decay=0.8, gradient_checkpointing=checkpointing),
+            learn=Learning(
+                lr_decay=0.8,
+                gradient_checkpointing=checkpointing,
+                trainable_dtype=torch.float32,
+            ),
             micro_batch_size=3,
         )
         return Runtime(
@@ -145,3 +156,5 @@ def test_flux_velocity_and_update_after_sleep(tmp_path: Path) -> None:
         ).run()
 
     torch.testing.assert_close(run(True), run(False), rtol=0, atol=0)
+    # FP32 cloned layers and their EMA receive BF16 activations from the base.
+    run(True, torch.bfloat16)

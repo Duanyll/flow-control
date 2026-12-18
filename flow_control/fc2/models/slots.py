@@ -163,9 +163,21 @@ class ClonedModule(nn.Module):
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         name = self.active.get()
-        if name in self.clones:
-            return self.clones[name](*args, **kwargs)
-        return self.base(*args, **kwargs)
+        if name not in self.clones:
+            return self.base(*args, **kwargs)
+        clone = self.clones[name]
+        # Like LoRA projections, cloned layers compute at the original layer's
+        # precision while retaining FP32 optimizer or EMA weights.
+        casts = {
+            key: weight.to(original.dtype)
+            for (key, weight), original in zip(
+                clone.named_parameters(), self.base.parameters(), strict=True
+            )
+            if weight.dtype != original.dtype
+        }
+        if casts:
+            return torch.func.functional_call(clone, casts, args, kwargs)
+        return clone(*args, **kwargs)
 
 
 class SlotTargets:

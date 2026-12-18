@@ -273,7 +273,9 @@ class VariantsMixin(Actor):
 
     @torch.no_grad()
     def update_variants(self, every: Literal["step", "epoch"]) -> None:
-        for name, variant in self.variants.items():
+        # Sources must update before downstream EMAs, even for forward references.
+        for name in self._resolved:
+            variant = self.variants.get(name)
             if not isinstance(variant, EmaVariant) or variant.every != every:
                 continue
             count = self.weights.counts.get_buffer(name)
