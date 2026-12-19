@@ -339,6 +339,6 @@ class VariantsMixin(Actor):
         ):
             await self._epoch_ema()
 
-    @op
+    @op.spmd
     def _epoch_ema(self) -> None:
         self.update_variants("epoch")

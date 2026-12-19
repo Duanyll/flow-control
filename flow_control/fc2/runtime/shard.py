@@ -2,12 +2,15 @@
 
 import asyncio
 from collections import defaultdict, deque
-from collections.abc import Hashable
+from collections.abc import AsyncGenerator, Callable, Hashable
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from itertools import count
 from typing import Any
 
 from .actors import Actor, current
+from .device import OpRejected
+from .world import Ranks
 
 type Key = tuple[str, str, Hashable]
 
@@ -16,7 +19,6 @@ type Key = tuple[str, str, Hashable]
 class _Batch:
     number: int
     rows: list[Any] = field(default_factory=list)
-    outputs: list[Any] = field(default_factory=list)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     result: asyncio.Future[list[Any]] = field(
         default_factory=lambda: asyncio.get_running_loop().create_future()
@@ -29,21 +31,67 @@ class Shard:
     def __init__(self) -> None:
         self._pending: dict[Key, deque[_Batch]] = defaultdict(deque)
         self._numbers = count(1)
-        self._lock = asyncio.Lock()
-        self._completed: dict[tuple[int, Key, int], str | None] = {}
+        self._locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        # Keep local rendezvous and enqueue in program order even if an entry
+        # starts several SPMD calls. One-sided requests never take this lock.
+        self.sequence = asyncio.Lock()
+        self._posts: asyncio.Queue[Callable[[], None]] = asyncio.Queue()
+        self._completed: set[tuple[int, Key, int]] = set()
 
-    def configure(self, replicas: set[tuple[int, ...]]) -> None:
-        # A device has a single queue. Two intersecting shards cannot choose
-        # their launch orders independently, even if their first ranks differ.
-        members = {current().world.rank}
+    def configure(self) -> None:
+        # Include whole meshes. Two disjoint SPMD groups can each span the
+        # same two shards. Independent leaders could then insert the two
+        # calls on opposite sides of a forward and form a dependency cycle.
+        world = current().world
+        members = {world.rank}
+        sharded = False
         while True:
             before = len(members)
-            for ranks in replicas:
-                if not members.isdisjoint(ranks):
-                    members.update(ranks)
+            for mesh in world.topology.values():
+                if not members.isdisjoint(mesh.ranks):
+                    members.update(mesh.ranks)
+                    sharded |= len(mesh.replicas[0]) > 1
             if len(members) == before:
+                # Without one-sided collectives, Gloo agreement suffices.
+                self._members = members if sharded else {world.rank}
                 self._leader = min(members)
                 return
+
+    @asynccontextmanager
+    async def _reserve(self, ranks: Ranks) -> AsyncGenerator[None]:
+        # Rank tuples are sorted by World.validate.
+        async with AsyncExitStack() as held:
+            for rank in ranks:
+                await held.enter_async_context(self._locks[rank])
+            yield
+
+    async def spmd[T](self, ranks: Ranks, submit: Callable[[], asyncio.Future[T]]) -> T:
+        """After CPU rendezvous, insert one local call per participant.
+
+        One representative of each connected set of meshes asks its leader
+        for a position in the launch order. Leaders only wait for enqueue.
+        The caller owns its arguments, CUDA work and result.
+        """
+        rt = current()
+        members = tuple(i for i in ranks if i in self._members)
+        if len(members) == 1:
+            return await submit()
+        posted: asyncio.Future[asyncio.Future[T]] = (
+            asyncio.get_running_loop().create_future()
+        )
+        self._posts.put_nowait(lambda: posted.set_result(submit()))
+        if rt.world.rank == members[0]:
+            await rt.peers.request(self._leader, "insert", members)
+        return await (await posted)
+
+    async def insert(self, ranks: Ranks) -> None:
+        async with self._reserve(ranks):
+            await asyncio.gather(*(current().peers.request(i, "post") for i in ranks))
+
+    async def post(self) -> None:
+        # Another rank can return from the Gloo rendezvous slightly earlier.
+        enqueue = await self._posts.get()
+        enqueue()
 
     async def submit(self, actor: Actor, method: str, key: Hashable, item: Any) -> Any:
         rt = current()
@@ -71,9 +119,9 @@ class Shard:
                     await rt.peers.request(
                         self._leader, "order", spec, rt.world.rank, batch.number
                     )
-                    batch.result.set_result(batch.outputs)
                 except Exception as e:
-                    batch.result.set_exception(e)
+                    if not batch.result.done():
+                        batch.result.set_exception(e)
 
             rt.peers.start(propose())
         try:
@@ -88,21 +136,17 @@ class Shard:
         replicas = rt.world.topology[spec[0]].replicas
         ranks = next(group for group in replicas if rank in group)
         request = (rank, spec, number)
-        async with self._lock:
+        async with self._reserve(ranks):
             while request not in self._completed:
                 replies = await asyncio.gather(
                     *(rt.peers.request(i, "launch", spec) for i in ranks)
                 )
-                # Every participating caller observes failures on any peer,
-                # including a peer with no inputs. Keep tensors local.
-                error = next((err for _, err in replies if err), None)
-                for i, (n, _) in zip(ranks, replies, strict=True):
+                for i, n in zip(ranks, replies, strict=True):
                     if n:
-                        self._completed[i, spec, n] = error
-            if error := self._completed.pop(request):
-                raise RuntimeError(error)
+                        self._completed.add((i, spec, n))
+            self._completed.remove(request)
 
-    async def launch(self, spec: Key) -> tuple[int, str | None]:
+    async def launch(self, spec: Key) -> int:
         rt = current()
         name, method, key = spec
         actor = rt.actors[name]
@@ -113,17 +157,11 @@ class Shard:
             batch.ready.set()
         rows = batch.rows if batch else []
         try:
-            with rt.call(actor):
-                results = await rt.queue.submit(fn, actor, key, rows)
-            if len(results) != len(rows):
-                raise RuntimeError(
-                    f"{name}.{method} returned {len(results)} outputs for {len(rows)} inputs"
-                )
-        except Exception as e:
-            return (
-                batch.number if batch else 0
-            ), f"Rank {rt.world.rank} {name}.{method} failed: {type(e).__name__}: {e}"
-        if batch:
-            batch.outputs = results
-            return batch.number, None
-        return 0, None
+            results = await rt.queue.submit(fn, actor, key, rows)
+        except OpRejected as error:
+            if batch:
+                batch.result.set_exception(error)
+        else:
+            if batch:
+                batch.result.set_result(results)
+        return batch.number if batch else 0

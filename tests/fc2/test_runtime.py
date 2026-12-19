@@ -124,13 +124,24 @@ class Broken(Entry):
             await task
         # An abandoned request used to take the first slot of the next batch.
         await asyncio.gather(actor.twice("cancel", 2), actor.twice("cancel", 3))
+        # A switch can overtake a partial batch. Reject it before the method
+        # touches a sleeping actor, and keep the entry alive.
+        late = asyncio.create_task(actor.twice("late", 4))
+        await asyncio.sleep(0)
+        await switch("idle")
+        with pytest.raises(RuntimeError, match="not ready"):
+            await late
         raise ValueError("abort")
 
 
 def test_cancelled_batch_cannot_outlive_actor() -> None:
     # Only the two live requests may reach the device before shutdown.
     rt = Runtime(
-        device="cpu", actors={"policy": Probe()}, entry=Broken(), batch_wait_seconds=1
+        device="cpu",
+        actors={"policy": Probe()},
+        entry=Broken(),
+        batch_wait_seconds=0.2,
+        placements={"idle": {}},
     )
     with pytest.raises(ValueError, match="abort"):
         rt.run()
@@ -140,5 +151,6 @@ def test_cancelled_batch_cannot_outlive_actor() -> None:
         ("load", threading.get_ident()),
         ("wake", "default"),
         ("cancel", 2, 3),
+        ("sleep",),
         ("close",),
     ]

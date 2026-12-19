@@ -1,5 +1,6 @@
 """OpenAI-compatible chat on the caller's loop, with optional server ownership."""
 
+import asyncio
 import os
 import subprocess
 from typing import Any, Literal
@@ -32,6 +33,7 @@ class LLMClient(Actor):
 
     _process: subprocess.Popen | None = PrivateAttr(default=None)
     _sleeping: bool = PrivateAttr(default=False)
+    _limits: dict[int, asyncio.Semaphore] = PrivateAttr(default_factory=dict)
     _sessions: dict[int, aiohttp.ClientSession] = PrivateAttr(default_factory=dict)
 
     def load(self) -> None:
@@ -73,11 +75,11 @@ class LLMClient(Actor):
             self._sleeping = False
 
     async def _disconnect(self, rank: int) -> None:
+        self._limits.pop(rank)
         await self._sessions.pop(rank).close()
 
-    def _http(self) -> aiohttp.ClientSession:
+    def _http(self, rank: int) -> aiohttp.ClientSession:
         rt = current()
-        rank = rt.world.rank if isinstance(self.endpoint, str) else rt.destination(self)
         if rank not in self._sessions:
             headers = {}
             if self.api_key_env:
@@ -89,6 +91,7 @@ class LLMClient(Actor):
                     path=str(socket_path(self.name, rank)), limit=self.max_concurrency
                 )
             )
+            self._limits[rank] = asyncio.Semaphore(self.max_concurrency)
             self._sessions[rank] = aiohttp.ClientSession(
                 connector=connector,
                 headers=headers,
@@ -108,8 +111,21 @@ class LLMClient(Actor):
         )
         payload = (options or ChatOptions()).model_dump(mode="json", exclude_none=True)
         payload.update(model=self.model, messages=messages)
-        with current().call(self, local=False):
-            async with self._http().post(
+        rt = current()
+        if isinstance(self.endpoint, str):
+            rt.targets(self)
+            rank = rt.world.rank
+        else:
+            rank = rt.destination(self)
+        session = self._http(rank)
+        # Limit requests before aiohttp encodes both images into a JSON body.
+        async with self._limits[rank]:
+            ranks = rt.targets(self)
+            if isinstance(self.endpoint, VllmServer) and rank not in ranks:
+                raise RuntimeError(
+                    f"Server {self.name!r} is no longer active on rank {rank}"
+                )
+            async with session.post(
                 f"{base}/chat/completions", json=payload
             ) as response:
                 if response.status >= 400:

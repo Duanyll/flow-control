@@ -7,15 +7,20 @@ import math
 import threading
 import time
 from collections import deque
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
 import torch
 
+from .world import World
+
 POLL_INTERVAL = 0.001  # seconds between checks for a completed host copy
-WINDOW = 2  # device operations the host may be ahead of the GPU
+
+
+class OpRejected(RuntimeError):
+    """The target became unavailable before the device method started."""
 
 
 class _Request(NamedTuple):
@@ -39,8 +44,9 @@ def _call_each(calls: list[Callable[[], Any]]) -> list[Any]:
 class DeviceQueue:
     """Private to one run. All CUDA launches share the caller's current stream."""
 
-    def __init__(self, device: torch.device, batch_wait_seconds: float) -> None:
-        self.device = device
+    def __init__(self, world: World, batch_wait_seconds: float) -> None:
+        self._world = world
+        self.device = device = world.device
         self._stream = (
             torch.cuda.current_stream(device) if device.type == "cuda" else None
         )
@@ -49,9 +55,7 @@ class DeviceQueue:
         self._waiting: set[_Queue] = set()  # the queues that hold requests
         self._order = itertools.count()
         self.batches: dict[tuple[Any, ...], Callable[[Any], asyncio.Future[Any]]] = {}
-        # The last operations launched, for the throttle.
-        self._events: deque[torch.cuda.Event] = deque(maxlen=WINDOW)
-        self._oneoff: Callable[[Callable[[], Any]], Awaitable[Any]] = self.batched(
+        self._oneoff: Callable[[Callable[[], Any]], asyncio.Future[Any]] = self.batched(
             _call_each, limit=1
         )
         self._outbox: list[tuple[_Queue, _Request]] = []  # loop thread only
@@ -64,7 +68,7 @@ class DeviceQueue:
         """Run `main` on the loop and serve its device operations from the calling thread.
 
         Cancel unfinished children before returning or raising to the caller.
-        A failure of the device thread also cancels all pending device requests.
+        A device failure ends this run. Distributed workers exit before cleanup.
         """
         loop = asyncio.new_event_loop()
         task = self._main = loop.create_task(self._root(main))
@@ -75,6 +79,7 @@ class DeviceQueue:
         try:
             self._serve(loop)
         except BaseException as error:
+            self._world.abort_distributed(error)
             with self._cv:
                 self._stopped = True  # whatever main still asks of the device raises
             loop.call_soon_threadsafe(self._fail, error)
@@ -95,8 +100,7 @@ class DeviceQueue:
         Calling the returned function on the loop posts one request and returns the
         future of its result. `fn` runs on the device thread with at most `limit`
         requests in arrival order and returns one result per request. The future
-        resolves when `fn` returns; an exception from `fn` goes to every request of
-        that batch.
+        resolves when `fn` returns. Device methods must not throw.
         """
         if limit < 1:
             raise ValueError(f"limit must be at least 1, got {limit}")
@@ -146,15 +150,15 @@ class DeviceQueue:
             self._outbox.clear()
             self._cv.notify()
 
-    async def submit[**P, T](
+    def submit[**P, T](
         self, fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs
-    ) -> T:
-        """Run `fn(*args, **kwargs)` on the device thread as an operation of its own.
+    ) -> asyncio.Future[T]:
+        """Enqueue immediately. The future resolves when the device thread launches the op.
 
         For anything that touches module or optimizer state. One-off operations are
         always ready and run in arrival order.
         """
-        return await self._oneoff(functools.partial(fn, *args, **kwargs))
+        return self._oneoff(functools.partial(fn, *args, **kwargs))
 
     # ------------------------------- Device thread ------------------------------ #
 
@@ -168,8 +172,6 @@ class DeviceQueue:
 
     def _next(self) -> tuple[_Queue, list[_Request]] | None:
         """Block until the take rule yields a batch; None once the loop has ended."""
-        if len(self._events) == WINDOW:
-            self._events[0].synchronize()  # throttle: WINDOW operations unfinished
         with self._cv:
             while not self._finished:
                 now = time.monotonic()
@@ -200,22 +202,13 @@ class DeviceQueue:
     def _launch(
         self, loop: asyncio.AbstractEventLoop, queue: _Queue, batch: list[_Request]
     ) -> None:
-        results: list[Any] = []
-        error: Exception | None = None
         try:
             results = queue.fn([request.payload for request in batch])
-            if len(results) != len(batch):
-                raise RuntimeError(
-                    f"{queue.fn} returned {len(results)} results for {len(batch)} requests"
-                )
-            if self._stream is not None:
-                event = torch.cuda.Event()
-                event.record()
-                self._events.append(event)
-        except Exception as e:  # the operation's own failure belongs to its requests
-            error = e
+        except OpRejected as error:
+            loop.call_soon_threadsafe(self._deliver, batch, [], error)
+            return
         # Resolve at launch: the results are device tensors, valid in any later operation.
-        loop.call_soon_threadsafe(self._deliver, batch, results, error)
+        loop.call_soon_threadsafe(self._deliver, batch, results, None)
 
     # -------------------------------- Loop thread ------------------------------- #
 
@@ -252,7 +245,7 @@ class DeviceQueue:
             await loop.shutdown_default_executor()
 
     def _deliver(
-        self, batch: list[_Request], results: list[Any], error: Exception | None
+        self, batch: list[_Request], results: list[Any], error: OpRejected | None
     ) -> None:
         for index, request in enumerate(batch):
             if request.future.done():  # cancelled while its batch ran

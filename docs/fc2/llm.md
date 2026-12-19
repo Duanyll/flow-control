@@ -82,7 +82,7 @@ class Rewrite(Config):
         return result["choices"][0]["message"]["content"]
 ```
 
-The method returns the full non-streaming response. `ChatOptions` accepts provider extensions. The actor supplies the model and the caller supplies the messages. The call uses the current rank's connection pool directly. `max_concurrency` limits connections per caller per endpoint. Sessions close on their own loop after task cleanup. Actor shutdown stops only the processes FC2 started.
+The method returns the full non-streaming response. `ChatOptions` accepts provider extensions. The actor supplies the model and the caller supplies the messages. The call uses the current rank's connection pool directly. `max_concurrency` limits requests per caller per endpoint before JSON encoding. A queued call checks placement again when it acquires a slot. Sessions close on their own loop after task cleanup. Actor shutdown stops only the processes FC2 started.
 
 ## Add a reward
 

@@ -56,9 +56,6 @@ async def optimize(
             # Keep a zero contribution even if the placeholder loss is NaN.
             loss = loss[None][:0].sum() if micro.padding else loss * batch.loss_scale
         total = total + loss.detach()
-        # Keep passive shards and online encoders available to other entries
-        # until every entry has the graphs it needs to start backward.
-        await entries.barrier()
         await model.backward(loss, sync=remaining == 0)
     value = await entries.mean(float(await host(total)))
     if not math.isfinite(value):

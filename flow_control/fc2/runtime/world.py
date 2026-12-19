@@ -1,7 +1,9 @@
 """Deployment, entry control and fixed per-actor meshes for a torchrun job."""
 
 import asyncio
+import hashlib
 import os
+import traceback
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import batched, count
@@ -79,29 +81,48 @@ class Topology:
     replicas: tuple[Ranks, ...]
     mesh: DeviceMesh | None = None
     control: dist.ProcessGroup | None = None
+    shard_control: dist.ProcessGroup | None = None
+
+    def rendezvous(self, actor: str, method: str) -> None:
+        """One fixed-size Gloo exchange before issuing a mesh-wide operation."""
+        assert self.control is not None
+        key = hashlib.blake2b(f"{actor}:{method}".encode(), digest_size=8).digest()
+        token = torch.tensor(
+            [int.from_bytes(key, signed=True)], dtype=torch.int64, device="cpu"
+        )
+        tokens = token.new_empty(len(self.ranks))
+        dist.all_gather_into_tensor(tokens, token, group=self.control)
+        if not torch.all(tokens == token):
+            raise RuntimeError(
+                f"Mesh {self.ranks} disagrees on SPMD operation {actor}.{method}"
+            )
 
     def open(self, world: "World") -> None:
         if len(self.ranks) == 1:
             return
-        full = self.ranks == world.ranks
-        self.control = (
-            world.control_group if full else _new_group(self.ranks, "fc2.seed")
-        )
+        # Passive workers can be in world.agree while an RPC invokes the mesh.
+        self.control = _new_group(self.ranks, "fc2.mesh")
         backend = "nccl" if world.is_cuda(self.ranks[0]) else "gloo"
 
         # All ranks create groups in exactly the same order, including nonmembers.
-        def axis(groups: tuple[Ranks, ...], name: str) -> dist.ProcessGroup | None:
+        def axis(
+            groups: tuple[Ranks, ...], name: str, *, control: bool = False
+        ) -> dist.ProcessGroup | None:
             selected = None
             for ranks in groups:
-                if ranks == world.ranks:
+                if ranks == world.ranks and not control:
                     selected = dist.group.WORLD
                 else:
-                    group = _new_group(ranks, name, backend)
+                    group = _new_group(ranks, name, "gloo" if control else backend)
                     if group is not None:
                         selected = group
             return selected
 
         shard = axis(self.replicas, "fc2.shard")
+        # The shard can still be serving forwards while a member is already
+        # waiting in the mesh rendezvous. These two Gloo sequences are independent.
+        if len(self.replicas[0]) > 1:
+            self.shard_control = axis(self.replicas, "fc2.shard_control", control=True)
         if len(self.replicas) == 1:
             if shard is not None:
                 self.mesh = DeviceMesh.from_group(
@@ -212,6 +233,18 @@ class World(Group):
     def close(self) -> None:
         if self.size > 1 and dist.is_initialized():
             dist.destroy_process_group()
+
+    def abort_distributed(self, error: BaseException) -> None:
+        """Leave peer termination to the launcher. Even cleanup can need a missing rank."""
+        if self.size > 1:
+            try:
+                error.add_note(f"FC2 device failure on rank {self.rank} of {self.size}")
+                os.write(
+                    2,
+                    "".join(traceback.format_exception(error)).encode(errors="replace"),
+                )
+            finally:
+                os._exit(1)
 
     @cached_property
     def checkpoint_group(self) -> dist.ProcessGroup | None:

@@ -170,6 +170,11 @@ class BulkRollouts(BaseRollouts):
     ) -> AsyncIterator[list[Row]]:
         for step in range(start, self.steps):
             async with current().placement(self.placement):
+                if self.placement is not None:
+                    # Remote targets may still be waking after our local switch.
+                    await current().barrier()
+                else:
+                    await current().world.entries.barrier()
                 rows = await self.finish(await self.sample(reader, step, step))
             yield rows
 

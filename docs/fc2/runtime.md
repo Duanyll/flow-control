@@ -159,17 +159,21 @@ The [inference example](../../examples/fc2/inference.jsonc) puts both `cpu_ranks
 |---|---|
 | NCCL on GPU, Gloo on CPU | Model mesh. Every sharded launch reaches each rank once, including ranks with empty batches. The DiT aligns the actual forwards and their backward dependencies. |
 | Gloo `fc2.control` | All ranks exchange endpoints, agree on entry decisions and switch placements. Passive workers wait without voting and can serve calls during that wait. |
-| Gloo `fc2.entries` and `fc2.seed` | Entry-only training progress and mesh-only seed I/O, respectively. Each can reuse control if its membership is the whole job. |
+| Gloo `fc2.entries` | Training progress, ranking and time-based save decisions. Reuses `fc2.control` when all ranks run entries. |
+| Gloo `fc2.mesh` | Seed I/O and SPMD op agreement on a fixed mesh. Independent of world decisions even when membership is identical. |
+| Gloo `fc2.shard_control` | CPU forward counts within each shard of size greater than one. A rank waiting for SPMD peers can still join incoming forwards. |
 | Gloo `fc2.checkpoint` | Independent DCP collectives can overlap training. Created lazily for whole-world training. When entries form a subset the job creates the group before workers start serving. |
-| TCP inside the torchrun job | Exported coroutine calls and sharded launch ordering. Active shards that share a device, directly or transitively, share a leader. Disjoint replicas have independent leaders. |
+| TCP inside the torchrun job | Exported coroutines and launch order for intersecting meshes with sharded ops. The leader reserves only the participating ranks, so disjoint replicas can launch independently. |
 
 A training step and preview in the two-rank example run in this order.
 
-1. At startup the default group provides the model mesh. The control group coordinates seed loading and exchanges TCP endpoints before either entry runs.
-2. Ranks queue local requests by actor, method and key. When a batch fills or its timer expires, the rank proposes a launch to the leader. Each shard member consumes its oldest matching batch or supplies an empty list. Every caller waits for the whole shard to acknowledge the op and receives any peer error. Tensors and autograd graphs stay local.
-3. `DenseDiT` groups local inputs by shape, reduces the maximum number of groups within the shard and pads missing forwards. Each training microbatch ends with an entry barrier before backward. Entries average the loss and the actor finalizes gradient reductions before applying the update.
-4. Rank 0 broadcasts the time-based save decision on the control group. All ranks save the final step unconditionally. The checkpoint group can still be writing when validation begins.
-5. Entries drain outstanding peer tasks and exchange placement names on the control group. Each rank applies the placement locally and joins a second barrier. With only one prompt, rank 1 reaches the return boundary early. Its Gloo wait runs in a worker thread so the event loop and device can still serve rank 0's sharded sampling calls and VAE decode. The entries switch back together.
+1. At startup, ranks create the model mesh, load the seed and exchange TCP endpoints before running entries.
+2. Ranks queue local requests by actor, method and key. When a batch fills or its timer expires, the rank proposes a launch to the leader. Each shard member consumes its oldest matching batch or supplies an empty list. Each caller receives its local result. Only the consumed batch numbers go back to the leader. Tensors and autograd graphs stay local.
+3. `DenseDiT` groups local inputs by shape, takes the maximum group count over the shard on CPU and pads missing forwards. Each rank calls `backward` with its own loss. Gloo checks the actor and method on the full mesh. The leader inserts the calls into the same order as sharded forwards and releases the reservation once all participants enqueue. Each caller awaits only its own device method. The entry checks the mean loss before the optimizer step.
+4. The first entry broadcasts the time-based save decision. All entries save the final step unconditionally. DCP staging uses the same SPMD ordering. The checkpoint group can still be writing when validation begins.
+5. Entries agree on the preview placement over Gloo. Every rank, including passive workers, queues the local lifecycle change in the same order as model calls. Validation explicitly calls `await current().barrier()` before sending requests to newly woken workers. With one prompt, rank 1 can reach the return switch early and continue serving rank 0's requests while waiting for its vote.
+
+The launch protocol exchanges CPU messages and never waits for a CUDA event. The device queue has no fixed limit on how many launches the CPU can issue ahead of the GPU. Explicit host reads, model code, moving optimizer state and staging a checkpoint can still wait for device work.
 
 By default, FSDP2 accumulates gradients locally and finalizes reduction once after the last backward. This can cost more memory. Different replicas can use different numbers of forwards. To overlap reduction with the final backward, set `learn.grad_forwards_per_backward` to a fixed count. The actor checks physical differentiable forwards, including padding and excluding block recomputation. A local count check cannot guarantee compatible trainable parameters and collective order across replicas. Leave it unset for variable graphs.
 
@@ -237,11 +241,25 @@ sequenceDiagram
 - Use a normal `async def` for composition. `@rpc` exports an actor method for `await current().invoke(name, method, ...)`. Use `invoke_on(rank, name, method, ...)` for a specific active rank or `broadcast(name, method, ...)` for a result per active rank. Stateful methods own their synchronization. Calls do not retry or roll back mutations. The receiver applies its optional input projection, moves selected tensors to the actor device and rejects tensors with autograd history. The caller can supply a serializable program.
 - Use `@op` for synchronous device code. Both threads share a CUDA stream. An op returns device tensors as soon as work launches. Use `await host(tensor)` for a CPU value. Keep training forwards, gradients and optimizer updates local.
 - `@op.batch(limit="micro_batch_size")` turns a method taking `(mode, list[Item])` into an awaitable taking `(mode, item)`. Each actor, method and mode has a FIFO. A full batch runs immediately. A partial batch becomes eligible after `batch_wait_seconds` (default 1 ms) from first consideration by the device thread. The method can split by shape and must restore request order.
-- Without `initial`, every actor wakes in its default use. For explicit phases, declare e.g. `"initial": "fit", "placements": {"fit": {"policy": "train"}, "draw": {"policy": "sample"}, "idle": {}}`. Join outstanding actor calls and finish gradient updates before `await switch("draw")`. A sampling policy parks optimizer state on CPU. Omitted actors sleep. The application owns synchronization and any tensors it retains across switches.
+- `@op.spmd` declares an operation on the actor's full mesh. Each member must call it once in the same order, with its own arguments. The caller owns compatible collective participation inside the method. The runtime rejects partial placements and checks the op identity at rendezvous. An absent participant can still leave peers waiting. A local actor or one-rank mesh takes the ordinary device path.
+
+Without `initial`, every actor wakes in its default use. For explicit phases, declare e.g. `"initial": "fit", "placements": {"fit": {"policy": "train"}, "draw": {"policy": "sample"}, "idle": {}}`. A sampling policy parks optimizer state on CPU. Omitted actors sleep.
+
+`await switch("draw")` returns after the local lifecycle change. An RPC coroutine can outlive the switch. Each local op checks availability at submission and again on the device thread. Routing fails if the placement has no destination. Entries decide when to join calls that need a particular model version or resource. Use `await current().barrier()` when all workers must have completed a change before the next request. Use `await current().world.entries.barrier()` to wait just for the entries.
 
 `@rpc(on="dit", inputs="project")` on a program selects the actor through its `dit` field. The sender projects inputs before moving tensors. The receiver looks up the exported method, rebuilds the program with Pydantic and executes its body locally. Only registered program types available on both ranks are supported. The wire format uses JSON and CPU-staged safetensors. Use it within a trusted job on a private network. A sampler sends its configuration and initial inputs once, creates its branch closures on the receiving rank and returns the final latent.
 
 Use `@op.batch(limit="micro_batch_size", sharded=True)` for model calls requiring participation on every shard. Use string, integer or tuple keys that can round-trip through JSON. When the actor is sharded, even a process with no local request must keep serving until all entries reach the same boundary. Use `async with current().placement(name)` in each entry to switch for a phase and return to the previous placement.
+
+Order SPMD calls consistently with switches on every participating rank. This also applies to a broadcast RPC that invokes an SPMD method. For example, await that broadcast before starting the next switch. A rank waiting for a mesh call while a peer waits for a switch can deadlock.
+
+## Failures
+
+Validate requests before dispatch. A missing destination or an actor that went to sleep while a batch was queued raises a catchable error before entering the device method. A coroutine can handle such failures and decide what to do next.
+
+Treat device methods as `noexcept`. An uncaught exception in a local, batched or SPMD op ends the run. Initial loading and placement changes use the same device queue. Returning the wrong number of batch results also fails the run. A single-process caller receives the original exception from `Runtime.run()`.
+
+In a distributed run the failing process writes the traceback and rank to stderr and exits with status 1 immediately. Cleanup, retry and error collectives could all hang if another rank is already inside a collective. Launch under a supervisor that stops the remaining ranks on failure. The single-node examples use `torchrun`. With multiple Slurm tasks, use `srun --kill-on-bad-exit=1` for the step. FC2 does not cancel an enclosing allocation.
 
 ## Rows and samplers
 

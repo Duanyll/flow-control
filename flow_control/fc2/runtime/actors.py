@@ -79,6 +79,11 @@ class Actor(Config, revalidate_instances="always"):
         return topology.control if topology else None
 
     @property
+    def shard_control(self) -> dist.ProcessGroup | None:
+        topology = current().world.topology.get(self.name)
+        return topology.shard_control if topology else None
+
+    @property
     def shard_group(self) -> dist.ProcessGroup | None:
         mesh = self.mesh
         return (

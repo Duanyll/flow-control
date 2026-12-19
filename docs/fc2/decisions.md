@@ -14,6 +14,14 @@ A deployment can include CPU callers, GPU workers and SPMD entries. An actor mes
 
 Every shard member enters the selected device op exactly once, including passive members with empty inputs. The model aligns its internal forwards within the shard. With shard size one this coordination disappears. Replicas can run independently during inference. Replicated training still needs gradient synchronization.
 
+Declare which ranks must launch a device method. A sharded batch can originate on one rank. An SPMD method needs a call from every mesh member. Both share a launch order where they intersect. The runtime coordinates CPU submission while earlier GPU work can continue. The model still owns its collectives and the application chooses when it needs a result on the host.
+
+Treat placement as a world operation. Agree on the requested change and order it with device launches. Each entry resumes after its local change. An in-flight coroutine can continue across the switch and its next op must find an active actor. Entries add a barrier when they need every remote target ready and join any work that requires the old placement.
+
+An RPC target identifies one actor. The coroutine body can use other actors later, just as a local coroutine can. Only the application knows when those dependencies end. There is no implicit RPC drain at a switch.
+
+Reject unavailable calls before entering a device method. Once the method starts, an unhandled exception is fatal. A peer may already be waiting for the next collective. Any recovery inside an op must preserve that collective sequence and the actor's state. The distributed failure path reports the traceback and exits immediately so the launcher can stop the job.
+
 Keep independent collective sequences separate. Entry decisions, model collectives and background checkpoint writes can progress at different rates. An entry waiting at a rendezvous must leave its loop and device able to serve peers. Telemetry should be sent independently of training collectives.
 
 For variable training graphs the default is to finalize gradient reduction after backward. This trades communication overlap and possibly extra gradient memory for flexibility. For regular graphs, a user may assert a fixed count of differentiable forwards per backward and opt into overlapped reduction. Check the count locally, including padding and excluding recomputation. The caller still owes compatible parameter participation and reduction order. Measure full training separately from LoRA.

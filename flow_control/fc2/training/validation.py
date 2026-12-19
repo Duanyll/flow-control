@@ -14,4 +14,8 @@ class Validation(ImageGeneration):
     async def run(self, step: int, shared: Reader | None = None) -> None:
         if step % self.every == 0:
             async with current().placement(self.placement):
+                # A preview can immediately route to a newly woken worker.
+                await current().barrier()
                 await self.generate(self.output / f"step_{step:07d}", shared)
+                if self.placement is None:
+                    await current().world.entries.barrier()

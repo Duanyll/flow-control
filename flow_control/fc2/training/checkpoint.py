@@ -167,7 +167,7 @@ class _Writer(dcp.FileSystemWriter):
         logger.info("Saved step %d to %s", self.header["step"], self.root)
 
 
-@op
+@op.spmd
 def _start_dcp(model: LearnableMixin, root: Path, progress: dict[str, int]) -> Future:
     slot = _manifest(root, reserve=True)["slot"]
     writer = _Writer(
@@ -186,7 +186,7 @@ def _start_dcp(model: LearnableMixin, root: Path, progress: dict[str, int]) -> F
     return result
 
 
-@op
+@op.spmd
 def _load_dcp(model: LearnableMixin, root: Path, plan: dict[str, int]) -> int:
     header = _manifest(root)
     if not header:

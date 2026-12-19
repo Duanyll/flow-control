@@ -113,7 +113,8 @@ class Peers:
             if rt.world.entries.rank < 0:
                 return await rt.worker()
             result = await rt.entry.main()
-            await rt.boundary("exit")
+            await self.drain()
+            await rt.world.agree(("exit", None))
             return result
 
     async def request(self, rank: int, method: str, *args: Any) -> Any:
@@ -134,7 +135,13 @@ class Peers:
 
     async def _invoke(self, method: str, *args: Any) -> Any:
         shard = current().shard
-        fn = {"rpc": receive, "order": shard.order, "launch": shard.launch}[method]
+        fn = {
+            "rpc": receive,
+            "order": shard.order,
+            "launch": shard.launch,
+            "insert": shard.insert,
+            "post": shard.post,
+        }[method]
         return await fn(*args)
 
     async def _handle(

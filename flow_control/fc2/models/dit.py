@@ -135,10 +135,10 @@ class DenseDiT(DiT):
 
     def forward_batch(self, rows: list[Row]) -> list[Tensor]:
         groups = [list(group) for _, group in groupby(rows, key=self._layout)]
-        shard_group = self.shard_group
+        shard_group = self.shard_control
         count = len(groups)
         if shard_group is not None:
-            length = torch.tensor(count, device=self.device)
+            length = torch.tensor(count, device="cpu")
             dist.all_reduce(length, op=dist.ReduceOp.MAX, group=shard_group)
             count = int(length.item())
         outputs = []

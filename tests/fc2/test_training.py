@@ -113,9 +113,7 @@ def test_uneven_microbatches_preserve_the_update(tmp_path: Path) -> None:
             atol=1e-7,
         )
     # A wrong forward-count promise must fail locally before backward can hang.
-    with pytest.RaisesGroup(
-        pytest.RaisesExc(RuntimeError, match="grad_forwards_per_backward=2")
-    ):
+    with pytest.raises(RuntimeError, match="grad_forwards_per_backward=2"):
         _run(tmp_path, "invalid.pt", steps=1, micro_batch=1, declared=2)
 
 
