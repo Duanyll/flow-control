@@ -7,32 +7,25 @@ from typing import Any, Concatenate, Protocol, overload
 
 import torch
 
-from .actors import Actor, Config, check_bindings, current, programs
+from .actors import Actor, Config, check_bindings, current, programs, serving
 from .device import OpRejected, upload
 from .row import map_tensors
 
-
-async def _joined[T](coro: Coroutine[Any, Any, T]) -> T:
-    """A cancellation cannot retract an announced collective or remote call."""
-    request = asyncio.create_task(coro)
-    try:
-        return await asyncio.shield(request)
-    except asyncio.CancelledError:
-        while not request.done():
-            try:
-                await asyncio.shield(request)
-            except asyncio.CancelledError:
-                continue
-        raise
+type Use = str | Callable[[Any], str | None] | None
 
 
-def _checked[A: Actor, **P, T](
-    fn: Callable[Concatenate[A, P], T],
-) -> Callable[Concatenate[A, P], T]:
+def _need(use: Use, mode: Any) -> str | None:
+    """A batch chooses its use from the mode it was called with."""
+    return use if use is None or isinstance(use, str) else use(mode)
+
+
+def _checked(
+    fn: Callable[..., Any], use: Use = None, whole: bool = False
+) -> Callable[..., Any]:
     # A queued op (in particular a partial batch) may outlive a placement.
-    def run(actor: A, /, *args: P.args, **kwargs: P.kwargs) -> T:
+    def run(actor: Actor, /, *args: Any, **kwargs: Any) -> Any:
         try:
-            current().require(actor)
+            current().require(actor, _need(use, args[0] if args else None), whole)
         except RuntimeError as error:
             raise OpRejected(str(error)) from error
         return fn(actor, *args, **kwargs)
@@ -40,56 +33,84 @@ def _checked[A: Actor, **P, T](
     return run
 
 
-class _Op:
-    def __call__[A: Actor, **P, T](
-        self, fn: Callable[Concatenate[A, P], T]
-    ) -> Callable[Concatenate[A, P], Coroutine[Any, Any, T]]:
-        run = _checked(fn)
+def _local(fn: Callable[..., Any], use: str | None) -> Callable[..., Any]:
+    run = _checked(fn, use)
 
-        @wraps(fn)
-        async def call(actor: A, /, *args: P.args, **kwargs: P.kwargs) -> T:
-            rt = current()
-            rt.require(actor)
+    @wraps(fn)
+    async def call(actor: Actor, /, *args: Any, **kwargs: Any) -> Any:
+        rt = current()
+        rt.require(actor, use)
+        return await rt.queue.submit(run, actor, *args, **kwargs)
+
+    return call
+
+
+def _spmd(fn: Callable[..., Any], use: str | None) -> Callable[..., Any]:
+    run = _checked(fn, use, whole=True)
+
+    @wraps(fn)
+    async def call(actor: Actor, /, *args: Any, **kwargs: Any) -> Any:
+        rt = current()
+        rt.require(actor, use, whole=True)
+        mesh = rt.world.topology.get(actor.name)
+        if mesh is None or len(mesh.ranks) == 1:
             return await rt.queue.submit(run, actor, *args, **kwargs)
+        if passive := set(mesh.ranks) - set(rt.world.entries.ranks):
+            raise RuntimeError(
+                f"{call.__qualname__} is called by the entry on every rank of mesh "
+                f"{mesh.ranks}, but ranks {sorted(passive)} run no entry"
+            )
 
-        return call
+        launched: list[asyncio.Future[Any]] = []
+        # Enqueue where the hub placed this call among launches and switches.
+        await rt.control.gather(
+            ("mesh", actor.name),
+            mesh.ranks,
+            call.__qualname__,
+            then=lambda _: launched.append(
+                rt.queue.submit(run, actor, *args, **kwargs)
+            ),
+        )
+        # Every rank runs a call whose round has formed, even if its caller left.
+        return await asyncio.shield(launched[0])
 
-    def spmd[A: Actor, **P, T](
-        self, fn: Callable[Concatenate[A, P], T]
-    ) -> Callable[Concatenate[A, P], Coroutine[Any, Any, T]]:
-        """All ranks of the actor's mesh call in the same order with local inputs."""
+    return call
 
-        run = _checked(fn)
 
-        @wraps(fn)
-        async def call(actor: A, /, *args: P.args, **kwargs: P.kwargs) -> T:
-            rt = current()
-            rt.require(actor)
-            mesh = rt.world.topology.get(actor.name)
-            if mesh is None or len(mesh.ranks) == 1:
-                return await rt.queue.submit(run, actor, *args, **kwargs)
+class _Decorator(Protocol):
+    def __call__[A: Actor, **P, T](
+        self, fn: Callable[Concatenate[A, P], T], /
+    ) -> Callable[Concatenate[A, P], Coroutine[Any, Any, T]]: ...
 
-            async def issue() -> T:
-                async with rt.shard.sequence:
-                    # A preceding switch may have changed the active replicas.
-                    if rt.targets(actor) != mesh.ranks:
-                        raise RuntimeError(
-                            f"SPMD op {actor.name}.{call.__name__} requires the full mesh {mesh.ranks}"
-                        )
-                    await asyncio.to_thread(
-                        mesh.rendezvous, actor.name, call.__qualname__
-                    )
-                    return await rt.shard.spmd(
-                        mesh.ranks,
-                        lambda: rt.queue.submit(run, actor, *args, **kwargs),
-                    )
 
-            return await _joined(issue())
+class _Form:
+    """Decorate a device method, bare or with the placement use it needs."""
 
-        return call
+    def __init__(self, build: Callable[[Callable[..., Any], str | None], Any]) -> None:
+        self._build = build
+
+    @overload
+    def __call__[A: Actor, **P, T](
+        self, fn: Callable[Concatenate[A, P], T], /
+    ) -> Callable[Concatenate[A, P], Coroutine[Any, Any, T]]: ...
+
+    @overload
+    def __call__(self, *, use: str) -> _Decorator: ...
+
+    def __call__(
+        self, fn: Callable[..., Any] | None = None, /, *, use: str | None = None
+    ) -> Any:
+        if fn is None:
+            return lambda fn: self._build(fn, use)
+        return self._build(fn, use)
+
+
+class _Op(_Form):
+    # Every rank of the actor's mesh calls in the same order with local inputs.
+    spmd = _Form(_spmd)
 
     def batch[A: Actor, M: Hashable, I, O](
-        self, *, limit: str | int, sharded: bool = False
+        self, *, limit: str | int, sharded: bool = False, use: Use = None
     ) -> Callable[
         [Callable[[A, M, list[I]], list[O]]],
         Callable[[A, M, I], Coroutine[Any, Any, O]],
@@ -99,8 +120,7 @@ class _Op:
         def decorate(
             fn: Callable[[A, M, list[I]], list[O]],
         ) -> Callable[[A, M, I], Coroutine[Any, Any, O]]:
-            @_checked
-            def run(actor: A, mode: M, items: list[I]) -> list[O]:
+            def checked(actor: A, mode: M, items: list[I]) -> list[O]:
                 results = fn(actor, mode, items)
                 if len(results) != len(items):
                     raise RuntimeError(
@@ -108,12 +128,14 @@ class _Op:
                     )
                 return results
 
+            run = _checked(checked, use)
+
             @wraps(fn)
             async def call(actor: A, mode: M, item: I) -> O:
                 rt = current()
-                rt.require(actor)
+                rt.require(actor, _need(use, mode))
                 if sharded and actor.shard_group is not None:
-                    return await rt.shard.submit(actor, call.__name__, mode, item)
+                    return await rt.control.submit(actor, call.__name__, mode, item)
                 key = (actor.name, fn, mode)
                 post = rt.queue.batches.get(key)
                 if post is None:
@@ -129,7 +151,7 @@ class _Op:
         return decorate
 
 
-op = _Op()
+op = _Op(_local)
 
 
 def _inference_value(value: torch.Tensor) -> torch.Tensor:
@@ -204,8 +226,8 @@ async def dispatch(
             obj.model_dump(mode="json"),
         )
     values = map_tensors((args, kwargs), _inference_value)
-    result = await _joined(
-        rt.peers.request(dest, "rpc", actor.name, exported.__name__, payload, values)
+    result = await rt.peers.request(
+        dest, "rpc", actor.name, exported.__name__, payload, values
     )
     return map_tensors(result, lambda t: upload(t, rt.world.device))
 
@@ -224,6 +246,7 @@ async def receive(
     name: str, method: str, program: tuple[str, dict] | None, values: tuple
 ) -> Any:
     """Execute the original body at destination without routing or projecting twice."""
+    serving.set(True)
     rt = current()
     actor = rt.actors[name]
     obj: Config = actor

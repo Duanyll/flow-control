@@ -1,28 +1,9 @@
 """Exchange only the numeric columns needed to rank a variable number of rows."""
 
-import asyncio
-
 import torch
-import torch.distributed as dist
-from torch import Tensor
 
 from flow_control.fc2.rollouts import BaseRolloutProgram, RewardBatch
 from flow_control.fc2.runtime import Row, current
-from flow_control.fc2.runtime.world import Group
-
-
-def _gather(entries: Group, table: Tensor) -> tuple[Tensor, list[int]]:
-    sizes = [torch.empty((), dtype=torch.long) for _ in entries.ranks]
-    dist.all_gather(sizes, torch.tensor(len(table)), group=entries.control_group)
-    counts = [int(size) for size in sizes]
-    if not max(counts):
-        return table, counts
-    # Gloo needs equal input sizes. Discard padding before computing statistics.
-    local = table.new_zeros(max(counts), table.size(1))
-    local[: len(table)] = table
-    parts = [torch.empty_like(local) for _ in counts]
-    dist.all_gather(parts, local, group=entries.control_group)
-    return torch.cat([part[:n] for part, n in zip(parts, counts, strict=True)]), counts
 
 
 async def rank_rows(
@@ -42,9 +23,9 @@ async def rank_rows(
             )
         columns.append((row["prompt_id"], *values, *(row[name] for name in fields)))
     table = torch.tensor(columns, dtype=torch.float32).reshape(-1, width)
-    counts = [len(rows)]
-    if entries.size > 1:
-        table, counts = await asyncio.to_thread(_gather, entries, table)
+    parts = await entries.gather("rewards", table)
+    counts = [len(part) for part in parts]
+    table = torch.cat(parts)
     if not len(table):
         raise ValueError(
             "Rollout program returned no training rows across the entire batch"

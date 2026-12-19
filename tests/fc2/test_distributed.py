@@ -50,10 +50,6 @@ class Worker(Actor):
         assert isinstance(remote, Worker)
         remote._resume.set()
 
-    @rpc
-    async def update(self) -> int:
-        return await self.reduce(current().world.rank)
-
     @op.spmd
     def reduce(self, rank: int) -> int:
         # Use the same Gloo group as apply. A launch inversion on either
@@ -97,7 +93,6 @@ class Exercise(Entry):
         worker = self.policy.get()
         pending = None
         async with rt.placement("draw"):
-            await rt.barrier()
             if not rt.world.rank:
                 result = await self.remote.run(torch.arange(2))
                 assert torch.equal(result["a"], result["b"])
@@ -111,7 +106,6 @@ class Exercise(Entry):
                     rt.invoke_on(1, "remote", "across_switch")
                 )
                 await rt.invoke_on(1, "remote", "started")
-        await rt.barrier()
         if pending is not None:
             await rt.invoke_on(1, "policy", "resume")
             with pytest.raises(RuntimeError, match="not ready"):
@@ -122,13 +116,9 @@ class Exercise(Entry):
             keys.append(3)
         async with asyncio.TaskGroup() as tasks:
             calls = [tasks.create_task(worker.apply(k, i)) for i, k in enumerate(keys)]
-            for _ in range(3):
-                if rt.world.entries.size == 1:
-                    # A passive worker can join SPMD via RPC while waiting for
-                    # the next world decision on an independent control group.
-                    assert await rt.broadcast("policy", "update") == {0: 0, 1: 1}
-                else:
-                    assert await worker.reduce(rt.world.rank) == rt.world.rank
+            # Every rank of the mesh makes an SPMD call from its own entry.
+            for _ in range(3 if rt.world.entries.size > 1 else 0):
+                assert await worker.reduce(rt.world.rank) == rt.world.rank
         values = [task.result() for task in calls]
         assert values == [i * k for i, k in enumerate(keys)]
 
@@ -159,7 +149,7 @@ def _run(rank: int, port: int) -> None:
 
 
 def test_one_sided_sampling_and_interleaved_shard_keys() -> None:
-    # A peer waiting in the control barrier must still service model collectives.
+    # A peer waiting for the others to switch must still service model collectives.
     # Per-rank FIFO order alone can send different variants into the same op.
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

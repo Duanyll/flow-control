@@ -27,6 +27,8 @@ if TYPE_CHECKING:
     from .runtime import Runtime
 
 _current: ContextVar[Runtime] = ContextVar("fc2_runtime")
+# Set in a task that runs an exported coroutine on behalf of another rank.
+serving: ContextVar[bool] = ContextVar("fc2_serving", default=False)
 
 
 def current() -> Runtime:
@@ -44,7 +46,10 @@ class Config(BaseModel):
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
-        if any(getattr(fn, "__fc2_on__", None) for fn in vars(cls).values()):
+        # A subclass can inherit the exported method of a program.
+        if any(getattr(fn, "__fc2_on__", None) for fn in vars(cls).values()) or any(
+            base in programs.values() for base in cls.__bases__
+        ):
             programs[f"{cls.__module__}.{cls.__qualname__}"] = cls
 
 
@@ -75,13 +80,9 @@ class Actor(Config, revalidate_instances="always"):
 
     @property
     def mesh_group(self) -> dist.ProcessGroup | None:
+        """A CPU group over the whole mesh for seed files."""
         topology = current().world.topology.get(self.name)
-        return topology.control if topology else None
-
-    @property
-    def shard_control(self) -> dist.ProcessGroup | None:
-        topology = current().world.topology.get(self.name)
-        return topology.shard_control if topology else None
+        return topology.io if topology else None
 
     @property
     def shard_group(self) -> dist.ProcessGroup | None:
@@ -89,6 +90,12 @@ class Actor(Config, revalidate_instances="always"):
         return (
             mesh.get_group("shard") if mesh is not None and mesh.size(-1) > 1 else None
         )
+
+    def shard_gather(self, value: Any) -> list[Any]:
+        """Inside a sharded device method, exchange one small host value per member."""
+        rt = current()
+        replica = rt.world.topology[self.name].replica(rt.world.rank)
+        return rt.control.gather_sync(("shard", self.name), replica, "align", value)
 
     def load(self) -> None: ...
     def sleep(self) -> None: ...

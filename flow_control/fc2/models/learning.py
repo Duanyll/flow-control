@@ -129,7 +129,7 @@ class LearnableMixin(VariantsMixin):
         self._optimizer.load_state_dict(state["optimizer"])
         self._scheduler.load_state_dict(state["scheduler"])
 
-    @op.spmd
+    @op.spmd(use="train")
     def backward(self, loss: Tensor, *, sync: bool = True) -> None:
         assert self.learn is not None
         declared = self.learn.grad_forwards_per_backward
@@ -152,7 +152,7 @@ class LearnableMixin(VariantsMixin):
             self.model.train()
         loss.backward()
 
-    @op.spmd
+    @op.spmd(use="train")
     def step(self) -> None:
         if self.learn is None or self._optimizer is None or self._scheduler is None:
             raise RuntimeError(
@@ -198,7 +198,7 @@ class LearnableMixin(VariantsMixin):
         )
         self._scheduler.load_state_dict(state["scheduler"])
 
-    @op
+    @op(use="train")
     def training_state(self) -> dict[str, Any]:
         state = self._optimizer_state()
         assert self.learn is not None
@@ -210,7 +210,7 @@ class LearnableMixin(VariantsMixin):
             }
         )
 
-    @op
+    @op(use="train")
     @torch.no_grad()
     def restore(self, state: dict[str, Any]) -> None:
         if self.learn is None or self._optimizer is None:

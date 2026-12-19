@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from typing import Any, Literal, Self
 
@@ -21,11 +21,13 @@ from .actors import (
     check_bindings,
     current,
 )
+from .control import Control
 from .device import DeviceQueue
-from .operations import _joined, dispatch
+from .operations import dispatch
 from .peers import Peers
-from .shard import Shard
 from .world import Mesh, Ranks, World
+
+type Decision = tuple[str, str | None]
 
 
 class Target(Config):
@@ -53,7 +55,9 @@ class Runtime(Config):
     _resources: AsyncExitStack = PrivateAttr()
     _world: World = PrivateAttr()
     _peers: Peers = PrivateAttr()
-    _shard: Shard = PrivateAttr()
+    _control: Control = PrivateAttr()
+    _exit: asyncio.Event = PrivateAttr()
+    _leaving: asyncio.Task[None] = PrivateAttr()
     _placement: str | None = PrivateAttr(default=None)
     _cursor: dict[str, int] = PrivateAttr(default_factory=dict)
     _queue: DeviceQueue | None = PrivateAttr(default=None)
@@ -107,8 +111,13 @@ class Runtime(Config):
         return self._world
 
     @property
-    def shard(self) -> Shard:
-        return self._shard
+    def control(self) -> Control:
+        return self._control
+
+    @property
+    def exiting(self) -> bool:
+        """Every entry has returned and no rank needs this one any more."""
+        return self._exit.is_set()
 
     def targets(self, actor: Actor) -> Ranks:
         # A switch on the device thread can publish a new placement at any time.
@@ -139,10 +148,25 @@ class Runtime(Config):
         """Per-run cleanup for resources owned by this rank's asyncio loop."""
         return self._resources
 
-    def require(self, actor: Actor) -> None:
-        if actor.name not in self._ready or self.actors.get(actor.name) is not actor:
+    def require(
+        self, actor: Actor, use: str | None = None, whole: bool = False
+    ) -> None:
+        """An unrestricted `default` actor serves every use a call can declare."""
+        name, placement = actor.name, self._placement
+        ready = self._ready.get(name)
+        if ready is None or self.actors.get(name) is not actor:
             raise RuntimeError(
-                f"Actor {actor.name!r} is not ready on rank {self.world.rank} in placement {self._placement!r}"
+                f"Actor {name!r} is not ready on rank {self.world.rank} in placement {placement!r}"
+            )
+        if use is not None and ready not in (use, "default"):
+            raise RuntimeError(
+                f"Actor {name!r} is not ready for {use!r}: placement {placement!r} wakes it for {ready!r}"
+            )
+        mesh = self.world.topology.get(name)
+        target = self._layouts[placement].get(name)
+        if whole and mesh and (target is None or target.ranks != mesh.ranks):
+            raise RuntimeError(
+                f"Actor {name!r} is not ready on its full mesh {mesh.ranks} in placement {placement!r}"
             )
 
     def _layout(self, rules: dict[str, str | Target]) -> dict[str, Target]:
@@ -188,10 +212,8 @@ class Runtime(Config):
             if self.world.rank in rule.ranks:
                 target[name] = rule.use
         # Lifecycle changes happen on the device thread, after already-launched work.
+        # The loop sees the previous placement until this one is complete.
         previous = self._ready
-        self._ready = {
-            name: use for name, use in previous.items() if target.get(name) == use
-        }
         for name in previous:
             if name not in target:
                 self.actors[name].sleep()
@@ -200,7 +222,7 @@ class Runtime(Config):
         order.extend(name for name in target if name not in previous)
         for name in order:
             use = target[name]
-            if self._ready.get(name) == use:
+            if previous.get(name) == use:
                 continue
             actor = self.actors[name]
             if actor._device is None:
@@ -211,37 +233,61 @@ class Runtime(Config):
         self._ready = target
         self._placement = placement
 
-    async def barrier(self) -> None:
-        """Entries can explicitly wait for passive workers as well as one another."""
-        await _joined(self.world.agree(("barrier", None)))
+    def _ordered[**P](
+        self, fn: Callable[P, None], *args: P.args, **kwargs: P.kwargs
+    ) -> asyncio.Future[None]:
+        """Run after the shared device operations this rank has heard of so far."""
+        if self._queue is not None:
+            return self.queue.submit(fn, *args, **kwargs)
+        fn(*args, **kwargs)
+        done = asyncio.get_running_loop().create_future()
+        done.set_result(None)
+        return done
 
-    async def worker(self) -> None:
-        while True:
-            action, name = await self.world.agree(None)
-            if action == "exit" or action == "phase failed":
-                return
-            if action == "switch":
-                async with self.shard.sequence:
-                    await self._switch(name)
+    async def _confirm(
+        self,
+        done: asyncio.Future[None],
+        decision: Decision,
+        then: Callable[[list[Any]], None] | None = None,
+    ) -> None:
+        await done
+        await self.control.gather("applied", self.world.ranks, decision, then=then)
+
+    async def _leave(self, decision: Decision) -> None:
+        # A rank stops only after its own proposals are answered and its device
+        # has run every shared operation, so no peer is left inside one.
+        await self.peers.drain()
+        flushed = self._ordered(lambda: None)
+        await self._confirm(flushed, decision, then=lambda _: self._exit.set())
+
+    def _decided(self, decision: Decision) -> asyncio.Task[None]:
+        """Every rank hears a decision at the same place in the hub's order."""
+        action, name = decision
+        if action == "switch":
+            # Other ranks wait for this confirmation even if the caller left.
+            applied = self._ordered(self._apply, name)
+            return self.peers.start(self._confirm(applied, decision))
+        self._leaving = asyncio.create_task(self._leave(decision))
+        return self._leaving
+
+    async def _decide(self, decision: Decision) -> None:
+        """Returns once every rank has acted on what the entries decided."""
+        world = self.world
+        heard: list[asyncio.Task[None]] = []
+        await self.control.gather(
+            "world",
+            world.entries.ranks,
+            decision,
+            then=lambda _: heard.append(self._decided(decision)),
+            audience=world.ranks,
+        )
+        await asyncio.shield(heard[0])
 
     async def switch(self, name: str | None) -> None:
+        """Every entry calls this. It returns once all ranks have applied the change."""
         if name is not None and name not in self.placements:
             raise ValueError(f"Unknown placement {name!r}")
-
-        async def issue() -> None:
-            async with self.shard.sequence:
-                await self.world.agree(("switch", name))
-                await self._switch(name)
-
-        await _joined(issue())
-
-    async def _switch(self, name: str | None) -> None:
-        if self._queue is None:
-            self._apply(name)
-        else:
-            await self.shard.spmd(
-                self.world.ranks, lambda: self.queue.submit(self._apply, name)
-            )
+        await self._decide(("switch", name))
 
     @asynccontextmanager
     async def placement(self, name: str | None) -> AsyncGenerator[None]:
@@ -250,15 +296,7 @@ class Runtime(Config):
             return
         previous = self._placement
         await self.switch(name)
-        try:
-            yield
-        except BaseException as error:
-            if self.world.size > 1:
-                try:
-                    await self.world.agree(("phase failed", None))
-                except RuntimeError as peer_error:
-                    error.add_note(str(peer_error))
-            raise
+        yield
         await self.switch(previous)
 
     async def invoke(self, name: str, method: str, /, *args: Any, **kwargs: Any) -> Any:
@@ -300,14 +338,27 @@ class Runtime(Config):
     async def _serve(self) -> Any:
         async with AsyncExitStack() as self._resources:
             try:
+                self._exit = asyncio.Event()
+                self.control.open()
+                self.control.listen("world", self._decided)
+                await self.peers.open()
                 # Initial loading has the same failure boundary as a later wake.
-                # Peers cannot send requests until all ranks exchange endpoints.
-                if self._queue is None:
-                    self._apply(self.initial)
-                else:
-                    await self.queue.submit(self._apply, self.initial)
-                return await self.peers.serve()
+                # No entry starts before every rank has loaded.
+                loaded = self._ordered(self._apply, self.initial)
+                await self._confirm(loaded, ("switch", self.initial))
+                if self.world.entries.rank < 0:
+                    await self._exit.wait()
+                    return None
+                result = await self.entry.main()
+                await self._decide(("exit", None))
+                return result
+            except BaseException as error:
+                # Other ranks cannot go on without this one, and cleanup could
+                # wait on them forever.
+                self.world.abort_distributed(error)
+                raise
             finally:
+                self.peers.close()
                 # Child tasks can still use rank-local resources in their finalizers.
                 leftover = asyncio.all_tasks() - {asyncio.current_task()}
                 for task in leftover:
@@ -333,7 +384,7 @@ class Runtime(Config):
             meshes[name] = Mesh(shard=int(os.environ.get("WORLD_SIZE", "1")))
         self._world = World(kind, self.cpu_ranks, self.entry_ranks, meshes)
         self._peers = Peers()
-        self._shard = Shard()
+        self._control = Control()
         self._layouts = {
             name: self._layout(p.root) for name, p in self.placements.items()
         }
@@ -341,7 +392,6 @@ class Runtime(Config):
         token = _current.set(self)
         try:
             self.world.open()
-            self.shard.configure()
             if self.world.device.type == "cuda" or any(
                 self.world.rank in target.ranks
                 for layout in self._layouts.values()

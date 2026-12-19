@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import torch
-import torch.distributed as dist
 from pydantic import PositiveInt
 from torch import Tensor, nn
 
@@ -90,11 +89,13 @@ class DiT(LearnableMixin):
         output = await self._velocity((self.resolve("default"), True), None)
         return output[:0].sum()
 
-    @op.batch(limit="micro_batch_size", sharded=True)
+    @op.batch(
+        limit="micro_batch_size",
+        sharded=True,
+        use=lambda key: "train" if key[1] else None,
+    )
     def _velocity(self, key: tuple[str, bool], rows: list[Row | None]) -> list[Tensor]:
         variant, grad = key
-        if grad and self._optimizer is None:
-            raise RuntimeError(f"Actor {self.name!r} is not ready to train")
         if self.model.training != grad:
             self.model.train(grad)
         with self.use_variant(variant), torch.set_grad_enabled(grad):
@@ -135,12 +136,8 @@ class DenseDiT(DiT):
 
     def forward_batch(self, rows: list[Row]) -> list[Tensor]:
         groups = [list(group) for _, group in groupby(rows, key=self._layout)]
-        shard_group = self.shard_control
-        count = len(groups)
-        if shard_group is not None:
-            length = torch.tensor(count, device="cpu")
-            dist.all_reduce(length, op=dist.ReduceOp.MAX, group=shard_group)
-            count = int(length.item())
+        sharded = self.shard_group is not None
+        count = max(self.shard_gather(len(groups))) if sharded else len(groups)
         outputs = []
         dtype = next(self.selected_model.parameters()).dtype
         for i in range(count):
@@ -149,7 +146,7 @@ class DenseDiT(DiT):
             if self._tail is not None and torch.is_grad_enabled():
                 x = x + self._tail.to(dtype)
             y = self._predict(batch, x, _times(batch, x.device)).float()
-            if shard_group is not None and torch.is_grad_enabled():
+            if sharded and torch.is_grad_enabled():
                 # Keep every rank's backward in reverse launch order. An empty
                 # sum is zero even if the padding output would have been NaN.
                 self._tail = y[:0].sum()
