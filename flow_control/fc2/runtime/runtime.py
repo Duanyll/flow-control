@@ -27,7 +27,7 @@ from .operations import dispatch
 from .peers import Peers
 from .world import Mesh, Ranks, World
 
-type Decision = tuple[str, str | None]
+type Decision = tuple[str, str]  # switch and a placement, or exit
 
 
 class Target(Config):
@@ -45,8 +45,14 @@ class Runtime(Config):
     entry: EntrySpec
     device: Literal["cpu", "cuda", "auto"] = "auto"
     batch_wait_seconds: float = Field(default=0.001, ge=0, allow_inf_nan=False)
+    collective_timeout_seconds: float | None = Field(
+        default=None, gt=0, allow_inf_nan=False
+    )
+    """End the job from a rank that has waited this long for the others to make
+    a call that every rank makes. Unlimited by default."""
     placements: dict[str, Placement] = Field(default_factory=dict)
-    initial: str | None = None
+    initial: str = "default"
+    """`default` wakes every actor as `default` unless `placements` defines it."""
     sharded: tuple[str, ...] = ()
     meshes: dict[str, Mesh] = Field(default_factory=dict)
     entry_ranks: Ranks | None = None
@@ -58,12 +64,12 @@ class Runtime(Config):
     _control: Control = PrivateAttr()
     _exit: asyncio.Event = PrivateAttr()
     _leaving: asyncio.Task[None] = PrivateAttr()
-    _placement: str | None = PrivateAttr(default=None)
+    _placement: str = PrivateAttr(default="default")
     _cursor: dict[str, int] = PrivateAttr(default_factory=dict)
     _queue: DeviceQueue | None = PrivateAttr(default=None)
     _loaded: list[Actor] = PrivateAttr(default_factory=list)
     _ready: dict[str, str] = PrivateAttr(default_factory=dict)
-    _layouts: dict[str | None, dict[str, Target]] = PrivateAttr(default_factory=dict)
+    _layouts: dict[str, dict[str, Target]] = PrivateAttr(default_factory=dict)
     _initialized: set[str] = PrivateAttr(default_factory=set)
 
     @field_validator("actors")
@@ -98,7 +104,7 @@ class Runtime(Config):
                 raise ValueError(
                     f"Placement {name!r} has unknown actors {sorted(missing)}"
                 )
-        if self.initial is not None and self.initial not in self.placements:
+        if self.initial not in {"default", *self.placements}:
             raise ValueError(f"Unknown initial placement {self.initial!r}")
         return self
 
@@ -196,7 +202,7 @@ class Runtime(Config):
             result[name] = target
         return result
 
-    def _apply(self, placement: str | None) -> None:
+    def _apply(self, placement: str) -> None:
         target = {}
         for name, rule in self._layouts[placement].items():
             topology = self.world.topology.get(name)
@@ -251,7 +257,10 @@ class Runtime(Config):
         then: Callable[[list[Any]], None] | None = None,
     ) -> None:
         await done
-        await self.control.gather("applied", self.world.ranks, decision, then=then)
+        # Loading a model can take longer than any wait for a peer's call.
+        await self.control.gather(
+            "applied", self.world.ranks, decision, then=then, bounded=False
+        )
 
     async def _leave(self, decision: Decision) -> None:
         # A rank stops only after its own proposals are answered and its device
@@ -283,14 +292,15 @@ class Runtime(Config):
         )
         await asyncio.shield(heard[0])
 
-    async def switch(self, name: str | None) -> None:
+    async def switch(self, name: str) -> None:
         """Every entry calls this. It returns once all ranks have applied the change."""
-        if name is not None and name not in self.placements:
+        if name not in self._layouts:
             raise ValueError(f"Unknown placement {name!r}")
         await self._decide(("switch", name))
 
     @asynccontextmanager
     async def placement(self, name: str | None) -> AsyncGenerator[None]:
+        """Switch for the body and back. None keeps the current placement."""
         if name is None:
             yield
             return
@@ -350,7 +360,7 @@ class Runtime(Config):
                     await self._exit.wait()
                     return None
                 result = await self.entry.main()
-                await self._decide(("exit", None))
+                await self._decide(("exit", ""))
                 return result
             except BaseException as error:
                 # Other ranks cannot go on without this one, and cleanup could
@@ -385,10 +395,11 @@ class Runtime(Config):
         self._world = World(kind, self.cpu_ranks, self.entry_ranks, meshes)
         self._peers = Peers()
         self._control = Control()
-        self._layouts = {
-            name: self._layout(p.root) for name, p in self.placements.items()
+        rules: dict[str, dict[str, str | Target]] = {
+            "default": dict.fromkeys(self.actors, "default")
         }
-        self._layouts[None] = self._layout(dict.fromkeys(self.actors, "default"))
+        rules.update((name, p.root) for name, p in self.placements.items())
+        self._layouts = {name: self._layout(rule) for name, rule in rules.items()}
         token = _current.set(self)
         try:
             self.world.open()

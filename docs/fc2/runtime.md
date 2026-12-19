@@ -13,8 +13,9 @@ Launch one process per rank with `torchrun`. A single process needs none of the 
 ```jsonc
 {
   "sharded": ["policy"]  // one shard group over all ranks
-  // "device": "auto",            // cuda when available
-  // "batch_wait_seconds": 0.001  // how long a partial batch waits for more callers
+  // "device": "auto",                   // cuda when available
+  // "batch_wait_seconds": 0.001,        // how long a partial batch waits for more callers
+  // "collective_timeout_seconds": null  // end the job when a collective call has waited this long
 }
 ```
 
@@ -42,7 +43,7 @@ An actor in neither `sharded` nor `meshes` is an independent copy on each rank t
 
 ```jsonc
 {
-  "initial": "fit",  // default: every actor awake as "default"
+  "initial": "fit",  // default: "default", which wakes every actor as "default"
   "placements": {
     "fit": {"policy": "train"},  // a use on every rank that can host the actor
     "draw": {"policy": "sample", "vae": {"ranks": [1]}}  // omitted actors sleep
@@ -195,7 +196,7 @@ The hub and the links between ranks are private TCP. Process groups carry only m
 
 The hub pairs the oldest waiting call of each rank: placement decisions together, entry exchanges together, SPMD calls per actor. It compares what was called, which is the method, the decision or the `gather` tag, and not the arguments. An entry therefore makes the calls of one kind from one task. Calls of different kinds can be in flight together.
 
-Ranks that make different calls all get a `RuntimeError` naming each rank's call. A rank that never makes the call leaves the others waiting, with no timeout.
+Ranks that make different calls all get a `RuntimeError` naming each rank's call. A rank that never makes the call leaves the others waiting. With `collective_timeout_seconds` set, a rank that has waited that long for the others' call ends the job as in contract 7. The timeout is not an exception, because a caller that caught it would have left the round. It does not bound the time ranks take to apply a placement.
 
 A collective call cannot be taken back. A cancelled caller is released once its round has formed, and the operation still runs on every rank. An exported coroutine serving another rank cannot make one, since it could be cancelled before it joins, and `Control.gather` raises there.
 
@@ -217,7 +218,7 @@ Every entry calls `switch(name)`. It returns when every rank, including workers,
 
 A coroutine that is in flight continues across a switch. Each of its later calls is checked against the placement in effect when that call reaches the device.
 
-`placement(name)` switches on entry and back on a normal exit. If its body raises, the placement stays and the exception propagates. `placement(None)` changes nothing, while `switch(None)` wakes every actor as `default`.
+`placement(name)` switches on entry and back on a normal exit. If its body raises, the placement stays and the exception propagates. `placement(None)` keeps the current placement, for a phase that has none configured. The placement named `default` wakes every actor as `default` unless `placements` defines it.
 
 ### 7. A failure ends the job
 

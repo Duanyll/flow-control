@@ -85,6 +85,7 @@ class Control:
         *,
         then: _Then | None = None,
         audience: Ranks | None = None,
+        bounded: bool = True,
     ) -> list[Any]:
         """The oldest waiting call of each of `ranks` on a channel forms one round.
 
@@ -95,6 +96,7 @@ class Control:
 
         Only an entry program makes these calls, and it cannot take one back.
         A cancelled caller leaves once its round has formed and `then` has run.
+        A `bounded` call that outlasts `collective_timeout_seconds` ends the job.
         """
         if len(ranks) == 1 and audience is None:
             if then is not None:
@@ -114,6 +116,15 @@ class Control:
         rt.peers.post(
             self._hub, "contribute", channel, ranks, audience, me, call, tag, value
         )
+        limit = rt.collective_timeout_seconds
+        if bounded and limit is not None and not future.done():
+            # Not an exception: a caller that caught it would have left the round.
+            late = TimeoutError(
+                f"Rank {me} waited {limit:g} s for the other ranks to make the call "
+                f"{tag!r} on {channel!r}"
+            )
+            timer = self._loop.call_later(limit, rt.world.abort_distributed, late)
+            future.add_done_callback(lambda _: timer.cancel())
         try:
             return await asyncio.shield(future)
         except asyncio.CancelledError:

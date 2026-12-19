@@ -69,6 +69,13 @@ class Failing(Entry):
         raise ValueError("boom")
 
 
+class Late(Entry):
+    async def main(self) -> None:
+        if current().world.rank:
+            await asyncio.sleep(600)  # never makes the call
+        await current().world.entries.barrier()
+
+
 class Cancelling(Entry):
     async def main(self) -> None:
         rt = current()
@@ -98,6 +105,10 @@ def _failing() -> None:
         sharded=("policy",),
         batch_wait_seconds=30,
     ).run()
+
+
+def _late() -> None:
+    Runtime(device="cpu", entry=Late(), collective_timeout_seconds=2).run()
 
 
 def _cancelling() -> None:
@@ -156,13 +167,18 @@ def test_replicas_align_forwards_independently() -> None:
     assert codes == [0, 0, 0, 0], errors
 
 
-def test_entry_failure_ends_every_rank() -> None:
+def test_failure_ends_every_rank() -> None:
     # On f83183a an entry that raised with a sharded call in flight never exited
     # and never printed its traceback. Its peers waited with it.
     codes, errors = _ranks("failing", 2, timeout=60)
     assert codes == [1, 1], errors
     assert "ValueError: boom" in errors[1]
     assert "Rank 1 left before the job agreed to exit" in errors[0]
+    # A rank that outwaits collective_timeout_seconds for a call its peer never
+    # makes ends the job the same way. It cannot catch the timeout and go on.
+    codes, errors = _ranks("late", 2, timeout=60)
+    assert codes == [1, 1], errors
+    assert "TimeoutError: Rank 0 waited 2 s" in errors[0]
 
 
 def test_cancelled_rpc_returns() -> None:
@@ -174,6 +190,9 @@ def test_cancelled_rpc_returns() -> None:
 
 
 if __name__ == "__main__":
-    {"replicas": _replicas, "failing": _failing, "cancelling": _cancelling}[
-        sys.argv[1]
-    ]()
+    {
+        "replicas": _replicas,
+        "failing": _failing,
+        "late": _late,
+        "cancelling": _cancelling,
+    }[sys.argv[1]]()
