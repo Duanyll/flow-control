@@ -1,6 +1,6 @@
 # Porting FC1 implementations to FC2
 
-The inventories map FC1 behavior to proposed files under `flow_control/fc2/`. Destinations that group related implementations into a subpackage describe the layout as each family grows. The existing [rollout implementation](../rollouts.md) is an example.
+The inventories cover FC1's built-in modules. Existing experiments under `flow_control/contrib/` are out of scope. Destinations under `flow_control/fc2/` show how to group related implementations as each family grows. The existing [rollout implementation](../rollouts.md) is an example.
 
 | Area | Inventory | First useful check |
 | --- | --- | --- |

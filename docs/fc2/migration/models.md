@@ -47,8 +47,7 @@ Keep `processors/base.py` for the task and preset interfaces and registries. Spl
 | `processors/components/{llm,prompts}.py` | `processors/prompts/{enhance,templates}.py` | Use the existing LLM client actor for prompt enhancement. Keep templates with the owning task or family. |
 
 Qwen Layered decodes a composite, a base image and separate layers. Provide a temporary decoded `Row` with `clean_image`, `base_image` and `layer_images` to consumers.
-Keep the ordinary single-image path simple. Port the optional `contrib/efficient_layered/{adapter,processor}.py` together after the Qwen path works.
-The optional `contrib/rgba_vae_training/{actors,loss,steps}.py` needs local generator and discriminator updates, both optimizer states in a checkpoint, and explicit FSDP wrapping of VAE submodules called outside `forward`.
+Keep the ordinary single-image path simple.
 
 ## Runtime boundaries and imports
 

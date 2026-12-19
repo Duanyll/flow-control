@@ -13,7 +13,6 @@ Paths below are relative to `flow_control/fc2/` unless specified. The [runtime](
 | [Cache formats](../../data/formats.md) | `data/cache/{index,reader,writer,pack}.py` | Keep optional index metadata on `Reader` through `map`. FC2 currently retains only locations. Add LMDB writing and packing. Preserve keys, costs, shape signatures, image sizes and shard offsets without reading payloads for planning. |
 | [Grouping](../../data/data.md#plans) and prompt selection | `data/plans/{plain,balanced,packed,prompts}.py` | Sort by cost within shuffled megabatches, support shard order and draw independent or chunked prompt batches. Return deterministic global row indices. Entries partition the indices and checkpoint the committed step or cursor. |
 | Offline processing | `entries/preprocess.py` | Move the entry out of `data`. Add inference preparation, optional extra fields and key reassignment. Reuse the online processor methods. Keep stochastic resampling after cache reads and seed it by epoch and row key. |
-| Dataset extensions | `contrib/efficient_layered/dataset.py`, `contrib/rgba_vae_training/data.py` | Keep Prism Layers Pro parsing and RGBA target crops and blending with their respective plugins. |
 
 Use `Reader.map`, `for_each` and `asyncio.to_thread` for the [preprocessing pipeline](../../scripts/cli.md#preprocess-pipeline). `@rpc` on encoder actors lets one entry distribute device work. Each output backend owns its write ordering and close semantics. An interrupted read or write can outlive its awaiting task.
 

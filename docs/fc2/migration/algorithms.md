@@ -8,7 +8,7 @@ Keep `Program`, the `Velocity` protocol and the prediction, transition and sampl
 
 | Destination | Available | Work to port from FC1 |
 | --- | --- | --- |
-| `samplers/predictions/{model,cfg,momentum,tiled}.py` | Model, CFG including asymmetric variants, contrib momentum | CFG renormalization, CFG++, tiled predictions with feathered stitching |
+| `samplers/predictions/{model,cfg,momentum,tiled}.py` | Model, CFG including asymmetric variants, momentum | CFG renormalization, CFG++, tiled predictions with feathered stitching |
 | `samplers/transitions/{base,euler,ddim,cps,dance,flash,differential}.py` | Euler and stochastic Euler | DDIM, CPS with its own likelihood, Dance, Flash with clipped noise, differential diffusion with a reference and mask |
 | `samplers/trajectories/{grid,window,sequential}.py` | Full grid | Partial and explicit grids, random SDE windows, sequential stages, renoise, initialization from a condition image |
 | `samplers/trajectories/{dpm,sa,unipc}.py` | | DPM, SA and Flow-UniPC multistep methods |
@@ -32,7 +32,7 @@ Use `rollouts/programs/{pointwise,round_robin}.py` for group construction and sc
 
 The entry collects small reward columns and group identifiers at a consistent point across ranks. The program chooses the estimator in `rollouts/advantage.py`. Compare FC1 per-prompt centering with global or group standard deviation, global normalization and GDPO separately. Preserve the loss denominator when migrating zero-weight rows. An advantage of zero still leaves the NFT reconstruction term active.
 
-An optional adapter for legacy reward servers can live in `rewards/scorers/remote.py`. New model scorers can use the same actor RPC as other models. Experiment-specific anchors, projection and gating can remain in contrib programs.
+An optional adapter for legacy reward servers can live in `rewards/scorers/remote.py`. New model scorers can use the same actor RPC as other models.
 
 ## Training
 
