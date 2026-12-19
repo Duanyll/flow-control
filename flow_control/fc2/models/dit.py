@@ -137,7 +137,7 @@ class DenseDiT(DiT):
     def forward_batch(self, rows: list[Row]) -> list[Tensor]:
         groups = [list(group) for _, group in groupby(rows, key=self._layout)]
         sharded = self.shard_group is not None
-        count = max(self.shard_gather(len(groups))) if sharded else len(groups)
+        count = max(self.shard_gather(len(groups)))
         outputs = []
         dtype = next(self.selected_model.parameters()).dtype
         for i in range(count):

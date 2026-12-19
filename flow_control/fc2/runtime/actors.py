@@ -92,9 +92,12 @@ class Actor(Config, revalidate_instances="always"):
         )
 
     def shard_gather(self, value: Any) -> list[Any]:
-        """Inside a sharded device method, exchange one small host value per member."""
+        """Inside a sharded device method, one small host value from every shard member."""
         rt = current()
-        replica = rt.world.topology[self.name].replica(rt.world.rank)
+        topology = rt.world.topology.get(self.name)
+        replica = topology.replica(rt.world.rank) if topology else ()
+        if len(replica) < 2:
+            return [value]
         return rt.control.gather_sync(("shard", self.name), replica, "align", value)
 
     def load(self) -> None: ...
