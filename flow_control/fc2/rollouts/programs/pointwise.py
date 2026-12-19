@@ -16,11 +16,14 @@ class PointwiseRolloutProgram(CandidateRolloutProgram):
     type: Literal["pointwise"] = "pointwise"
     reward: Scorers
 
-    async def finish(self, group: list[Row], *, processor: BaseProcessor) -> list[Row]:
-        async def evaluate(row: Row) -> Row:
+    async def evaluate(
+        self, draws: list[asyncio.Task[Row]], processor: BaseProcessor, seed: int
+    ) -> list[Row]:
+        async def evaluate_one(draw: asyncio.Task[Row]) -> Row:
+            row = await draw
             scores = await self.score(await decoded(row, processor))
             return row | {"reward": scores}
 
         async with asyncio.TaskGroup() as tasks:
-            jobs = [tasks.create_task(evaluate(row)) for row in group]
+            jobs = [tasks.create_task(evaluate_one(draw)) for draw in draws]
         return [job.result() for job in jobs]

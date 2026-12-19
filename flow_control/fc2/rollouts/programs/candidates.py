@@ -1,6 +1,8 @@
 """Shared candidate generation, decoding and scoring."""
 
 import asyncio
+from abc import abstractmethod
+from collections.abc import Callable
 
 from pydantic import PositiveInt
 
@@ -11,7 +13,7 @@ from flow_control.fc2.runtime import Row
 from ..base import BaseRolloutProgram, SampleOne, rollout_seed
 
 
-class CandidateRolloutProgram(BaseRolloutProgram[list[Row]]):
+class CandidateRolloutProgram(BaseRolloutProgram):
     candidates: PositiveInt = 2
     reward: Scorers | None
 
@@ -21,11 +23,17 @@ class CandidateRolloutProgram(BaseRolloutProgram[list[Row]]):
             weight for scorer in self.reward or () for weight in scorer.weights
         )
 
-    async def sample(
-        self, prompt: Row, *, seed: int, sample_one: SampleOne
+    async def run(
+        self,
+        prompt: Row,
+        *,
+        seed: int,
+        sample_one: SampleOne,
+        processor: BaseProcessor,
+        sampled: Callable[[], None],
     ) -> list[Row]:
         async with asyncio.TaskGroup() as tasks:
-            jobs = [
+            draws = [
                 tasks.create_task(
                     sample_one(
                         prompt,
@@ -35,7 +43,16 @@ class CandidateRolloutProgram(BaseRolloutProgram[list[Row]]):
                 )
                 for i in range(self.candidates)
             ]
-        return [job.result() for job in jobs]
+            result = tasks.create_task(self.evaluate(draws, processor, seed))
+            await asyncio.gather(*draws)
+            sampled()
+        return result.result()
+
+    @abstractmethod
+    async def evaluate(
+        self, draws: list[asyncio.Task[Row]], processor: BaseProcessor, seed: int
+    ) -> list[Row]:
+        """Each candidate becomes available independently."""
 
     async def score(self, row: Row) -> tuple[float, ...]:
         if not self.reward:

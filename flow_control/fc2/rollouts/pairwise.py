@@ -33,18 +33,22 @@ async def preference(
 
 
 async def win_rates(
-    judge: BaseJudge, rows: list[Row], games: list[tuple[int, int]], swap_orders: bool
+    judge: BaseJudge,
+    images: list[asyncio.Task[Row]],
+    games: list[tuple[int, int]],
+    swap_orders: bool,
 ) -> list[float]:
+    async def prepare(image: asyncio.Task[Row]) -> Row:
+        return await judge.prepare(await image)
+
+    async def play(i: int, j: int) -> float:
+        return await preference(judge, await members[i], await members[j], swap_orders)
+
     async with asyncio.TaskGroup() as tasks:
-        prepared = [tasks.create_task(judge.prepare(row)) for row in rows]
-    members = [job.result() for job in prepared]
-    async with asyncio.TaskGroup() as tasks:
-        results = [
-            tasks.create_task(preference(judge, members[i], members[j], swap_orders))
-            for i, j in games
-        ]
-    wins = [0.0] * len(rows)
-    played = [0] * len(rows)
+        members = [tasks.create_task(prepare(image)) for image in images]
+        results = [tasks.create_task(play(i, j)) for i, j in games]
+    wins = [0.0] * len(images)
+    played = [0] * len(images)
     for (i, j), task in zip(games, results, strict=True):
         wins[i] += task.result()
         wins[j] += 1 - task.result()

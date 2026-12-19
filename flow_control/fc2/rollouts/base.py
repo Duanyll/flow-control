@@ -2,6 +2,7 @@
 
 import hashlib
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import Annotated, Protocol
 
 from pydantic import SerializeAsAny
@@ -28,7 +29,7 @@ class SampleOne(Protocol):
         ...
 
 
-class BaseRolloutProgram[G](Config, ABC):
+class BaseRolloutProgram(Config, ABC):
     sampler: Sampler = GridSampler()
     advantage: AdvantageEstimator = PerPromptAdvantage()
 
@@ -38,12 +39,18 @@ class BaseRolloutProgram[G](Config, ABC):
         return (1.0,)
 
     @abstractmethod
-    async def sample(self, prompt: Row, *, seed: int, sample_one: SampleOne) -> G:
-        """Perform work which should see the sampling version of the policy."""
-
-    @abstractmethod
-    async def finish(self, group: G, *, processor: BaseProcessor) -> list[Row]:
-        """Return training rows with reward columns. Lookahead may overlap this work with training."""
+    async def run(
+        self,
+        prompt: Row,
+        *,
+        seed: int,
+        sample_one: SampleOne,
+        processor: BaseProcessor,
+        sampled: Callable[[], None],
+    ) -> list[Row]:
+        """Return training rows with rewards. Optionally call sampled() as soon
+        as subsequent work may overlap an update to the sampling policy.
+        """
 
     @property
     def advantage_fields(self) -> tuple[str, ...]:

@@ -2,8 +2,9 @@
 
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Mapping
-from typing import Any, Literal
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from functools import partial
+from typing import Literal
 
 from pydantic import PositiveInt
 
@@ -29,6 +30,9 @@ from .update import Microbatch, Update
 
 logger = get_logger(__name__)
 
+type Pending = list[asyncio.Task[list[Row]]]
+type Launch = Callable[[int, int], Awaitable[Pending]]
+
 
 class BaseRollouts(Entry, ABC):
     data: Source
@@ -39,6 +43,7 @@ class BaseRollouts(Entry, ABC):
     prompts: PositiveInt = 1
     micro_batch: PositiveInt = 1
     concurrency: PositiveInt = 4
+    max_in_flight: PositiveInt | None = None
     seed: int = 0
     checkpoint: Checkpoint | None = None
 
@@ -46,16 +51,22 @@ class BaseRollouts(Entry, ABC):
         self.dynamics.validate_policy(self.dynamics.dit.resolve(actors))
 
     @abstractmethod
-    def batches(
-        self, reader: Reader, start: int, tasks: asyncio.TaskGroup
-    ) -> AsyncIterator[list[Row]]:
+    def batches(self, start: int, launch: Launch) -> AsyncIterator[list[Row]]:
         """Yield locally scored candidates in optimizer order."""
 
-    async def sample(self, reader: Reader, step: int, version: int) -> dict[int, Any]:
+    async def start(
+        self,
+        reader: Reader,
+        tasks: asyncio.TaskGroup,
+        capacity: asyncio.Semaphore,
+        step: int,
+        version: int,
+    ) -> Pending:
+        """Return when every local program has released the sampling policy."""
         entries = current().world.entries
-        groups: dict[int, Any] = {}
+        groups: dict[int, asyncio.Task[list[Row]]] = {}
 
-        async def generate(prompt_id: int) -> None:
+        async def generate(prompt_id: int, sampled: asyncio.Event) -> list[Row]:
             index = (step * self.prompts + prompt_id) % len(reader)
             prompt = await reader.get(index)
             key = prompt["key"]
@@ -72,24 +83,35 @@ class BaseRollouts(Entry, ABC):
                 }
                 return await self.dynamics.sample(candidate, seed, sampler, variant)
 
-            groups[prompt_id] = await self.rollout.sample(
-                prompt, seed=group_seed, sample_one=sample_one
+            rows = await self.rollout.run(
+                prompt,
+                seed=group_seed,
+                sample_one=sample_one,
+                processor=self.processor,
+                sampled=sampled.set,
             )
+            return [row | {"prompt_id": prompt_id} for row in rows]
+
+        async def start_one(i: int) -> None:
+            await capacity.acquire()
+            sampled = asyncio.Event()
+
+            def done(_: asyncio.Task[list[Row]]) -> None:
+                # Returning without an early signal releases both slots.
+                sampled.set()
+                capacity.release()
+
+            job = groups[i] = tasks.create_task(generate(i, sampled))
+            job.add_done_callback(done)
+            await sampled.wait()
 
         slots = range(entries.rank, self.prompts, entries.size)
-        await for_each(generate, slots, limit=self.concurrency)
-        return groups
+        await for_each(start_one, slots, limit=self.concurrency)
+        return [groups[i] for i in slots]
 
-    async def finish(self, groups: dict[int, Any]) -> list[Row]:
-        results: dict[int, list[Row]] = {}
-
-        async def finish_one(i: int) -> None:
-            results[i] = await self.rollout.finish(
-                groups.pop(i), processor=self.processor
-            )
-
-        await for_each(finish_one, sorted(groups), limit=self.concurrency)
-        return [row | {"prompt_id": i} for i in sorted(results) for row in results[i]]
+    @staticmethod
+    async def finish(groups: Pending) -> list[Row]:
+        return [row for group in groups for row in await group]
 
     async def update(self, rows: list[Row], step: int) -> float:
         entries = current().world.entries
@@ -150,8 +172,11 @@ class BaseRollouts(Entry, ABC):
             saves(checkpoint, policy, plan, self.steps) as save,
             asyncio.TaskGroup() as tasks,
         ):
-            async for rows in self.batches(reader, step, tasks):
+            capacity = asyncio.Semaphore(self.max_in_flight or 2 * self.concurrency)
+            launch = partial(self.start, reader, tasks, capacity)
+            async for rows in self.batches(step, launch):
                 loss = await self.update(rows, step)
+                del rows
                 await policy.update_epoch()
                 step += 1
                 if entries.rank == 0:
@@ -165,9 +190,7 @@ class BulkRollouts(BaseRollouts):
     type: Literal["bulk"] = "bulk"
     placement: str | None = None
 
-    async def batches(
-        self, reader: Reader, start: int, tasks: asyncio.TaskGroup
-    ) -> AsyncIterator[list[Row]]:
+    async def batches(self, start: int, launch: Launch) -> AsyncIterator[list[Row]]:
         for step in range(start, self.steps):
             async with current().placement(self.placement):
                 if self.placement is not None:
@@ -175,30 +198,28 @@ class BulkRollouts(BaseRollouts):
                     await current().barrier()
                 else:
                     await current().world.entries.barrier()
-                rows = await self.finish(await self.sample(reader, step, step))
+                rows = await self.finish(await launch(step, step))
             yield rows
+            del rows
 
 
 @entry_registry.register("lookahead")
 class LookaheadRollouts(BaseRollouts):
-    """Fixed placement. Only finish may overlap the optimizer update."""
+    """Fixed placement. Work after sampled() may overlap the optimizer update."""
 
     type: Literal["lookahead"] = "lookahead"
 
-    async def batches(
-        self, reader: Reader, start: int, tasks: asyncio.TaskGroup
-    ) -> AsyncIterator[list[Row]]:
+    async def batches(self, start: int, launch: Launch) -> AsyncIterator[list[Row]]:
         pending = None
         for step in range(start, self.steps):
             # All updates to the shared policy must finish before sampling.
             await current().world.entries.barrier()
             version = start if pending is None else step - 1
-            groups = await self.sample(reader, step, version)
-            scoring = tasks.create_task(self.finish(groups))
+            groups = await launch(step, version)
             if pending is not None:
                 # The reward gather in update also ensures that all entries
                 # have finished reading the policy for the next batch.
-                yield await pending
-            pending = scoring
+                yield await self.finish(pending)
+            pending = groups
         if pending is not None:
-            yield await pending
+            yield await self.finish(pending)

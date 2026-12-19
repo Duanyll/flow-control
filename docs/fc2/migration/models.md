@@ -52,7 +52,7 @@ Keep the ordinary single-image path simple.
 ## Runtime boundaries and imports
 
 - Existing `@rpc`, `@op` and sharded batch ops cover these model calls. For FLUX.2 KV and Cosmos3 KV, allocate cache state inside each sampling call on the target process. Isolate branches, conditions and variants. Discard the cache with the trajectory and disable reuse for gradient calls or changing weights.
-- Shard members receive the same op even with empty local inputs. Align physical forwards and retain padding graphs locally. A single device queue serializes individual updates. Overlapping independent forward collectives with backward on the same FSDP group would need shared ordering across ranks. Use separate actors on disjoint ranks or finish policy reads before training.
+- Shard members receive the same op even with empty local inputs. Align physical forwards and retain padding graphs locally. Use `@op.spmd` for mesh-wide collectives such as backward and optimizer updates. The runtime orders them with sharded launches on the same devices.
 - Import `models/arch/* → models/dit → models/learning → models/variants → models/{slots,loader} → runtime`. Only `models/sampling.py` needs both DiT and the sampler interface. Samplers type their model dependency as a velocity callable.
 - Import `processors/tasks/* → processors/base` and `processors/presets/* → processors/base` plus concrete encoder and VAE actor types. Encoders depend on the loader and runtime. Neither side needs a type import from training or inference.
 - Keep package initializers light. Load concrete registration modules from `register_builtins()` before schema generation. Import optional model libraries inside construction methods.

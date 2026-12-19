@@ -34,7 +34,7 @@ Pass capabilities into algorithms at the call site. The sampler accepts `Velocit
 
 The current primitives cover the ordinary ports listed above. A few deployment choices need separate work.
 
-- A second source of sharded forwards on training ranks needs an ordering protocol with SPMD backward and optimizer collectives. Today use separate phases or disjoint ranks for those collectives.
+- Overlapping sharded forwards with mesh-wide updates uses `@op.batch(sharded=True, ...)` and `@op.spmd`. Each algorithm decides which reads need a stable policy version.
 - Model replacement across live replicas needs a coordinated switch. Changing mesh membership or the actor graph currently requires restarting the deployment.
 - GRPO replay stays on the sampling rank. Delegating trajectories with remote lifetimes or broadcasting updates for a fully asynchronous learner would require additional design.
 

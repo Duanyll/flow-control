@@ -28,18 +28,23 @@ class RoundRobinRolloutProgram(CandidateRolloutProgram):
     def weights(self) -> tuple[float, ...]:
         return (self.weight, *super().weights)
 
-    async def finish(self, group: list[Row], *, processor: BaseProcessor) -> list[Row]:
-        seed = rollout_seed(group[0]["sample_seed"], "pairwise")
-        games = schedule(len(group), self.opponents, seed)
+    async def evaluate(
+        self, draws: list[asyncio.Task[Row]], processor: BaseProcessor, seed: int
+    ) -> list[Row]:
+        async def view(draw: asyncio.Task[Row]) -> Row:
+            return await decoded(await draw, processor)
+
+        async def score_one(image: asyncio.Task[Row]) -> tuple[float, ...]:
+            return await self.score(await image)
+
+        games = schedule(len(draws), self.opponents, rollout_seed(seed, "pairwise"))
         async with asyncio.TaskGroup() as tasks:
-            images = [tasks.create_task(decoded(row, processor)) for row in group]
-        views = [job.result() for job in images]
-        async with asyncio.TaskGroup() as tasks:
+            images = [tasks.create_task(view(draw)) for draw in draws]
+            scores = [tasks.create_task(score_one(image)) for image in images]
             wins = tasks.create_task(
-                win_rates(self.judge, views, games, self.swap_orders)
+                win_rates(self.judge, images, games, self.swap_orders)
             )
-            scores = [tasks.create_task(self.score(view)) for view in views]
         return [
-            row | {"reward": (rate, *score.result())}
-            for row, rate, score in zip(group, wins.result(), scores, strict=True)
+            draw.result() | {"reward": (rate, *score.result())}
+            for draw, rate, score in zip(draws, wins.result(), scores, strict=True)
         ]
