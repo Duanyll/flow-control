@@ -83,7 +83,7 @@ class AnchoredRolloutProgram(BaseRolloutProgram):
 
 ## Advantage and update
 
-The entry gathers counts and a padded numeric table on the entry Gloo group. It removes padding before any statistics. A prompt group can return zero or more rows. At least one training row must be returned across the batch. Images, latent tensors and GRPO trajectories stay local during this exchange.
+The entries exchange their numeric tables with `world.entries.gather`. A prompt group can return zero or more rows. At least one training row must be returned across the batch. Images, latent tensors and GRPO trajectories stay local during this exchange.
 
 | `rollout.advantage.type` | Calculation |
 |---|---|

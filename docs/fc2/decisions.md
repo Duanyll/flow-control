@@ -1,6 +1,6 @@
 # FC2 design decisions
 
-These are design constraints and tradeoffs. See [the runtime guide](runtime.md) for the implemented surface.
+These are design constraints and tradeoffs. See [the runtime](runtime.md) for the implemented surface and its contracts.
 
 ## State has an owner
 
@@ -16,7 +16,7 @@ Every shard member enters the selected device op exactly once, including passive
 
 Declare which ranks must launch a device method. A sharded batch can originate on one rank. An SPMD method needs a call from every mesh member. Both share a launch order where they intersect. The runtime coordinates CPU submission while earlier GPU work can continue. The model still owns its collectives and the application chooses when it needs a result on the host.
 
-Treat placement as a world operation. Agree on the requested change and order it with device launches. Each entry resumes after its local change. An in-flight coroutine can continue across the switch and its next op must find an active actor. Entries add a barrier when they need every remote target ready and join any work that requires the old placement.
+Treat placement as a world operation. Agree on the requested change and order it with device launches. Every entry resumes once all ranks have applied it. An in-flight coroutine can continue across the switch and its next op must find an active actor. Entries join any work that requires the old placement.
 
 An RPC target identifies one actor. The coroutine body can use other actors later, just as a local coroutine can. Only the application knows when those dependencies end. There is no implicit RPC drain at a switch.
 

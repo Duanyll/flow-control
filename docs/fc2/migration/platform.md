@@ -39,7 +39,7 @@ Changing a sampler uses a fresh configuration per request. Loading a checkpoint 
 | `training/checkpoint.py` saves a single learnable actor and progress to `.pt` or two alternating DCP slots. | Keep timing and resume policy here. Split publication and storage into `checkpoints/{manifest,dcp,single}.py` if adding historical snapshots, retention or multiple actors. Store only progress the entry can reconstruct. |
 | Rank logs and training loss | Add `observability/run.py` for run and attempt identities, `events.py` for metrics and artifacts, `collector.py` for TCP ingestion and JSONL append, `profile.py` for per-rank traces. Keep [reports and dashboards](../../training/outputs.md) optional consumers. |
 
-Entry decisions run in order on the entry Gloo group. DCP uploads have their own Gloo group. Model collectives use the actor mesh. Send telemetry independently of those sequences. A single collector can aggregate events by run, attempt, rank and step without blocking training on a logging collective.
+Entry exchanges pair in call order through the [runtime](../runtime.md) hub. DCP uploads have their own Gloo group. Model collectives use the actor mesh. Send telemetry independently of those sequences. A single collector can aggregate events by run, attempt, rank and step without blocking training on a logging collective.
 
 ## Imports
 
