@@ -163,13 +163,15 @@ Members live beside the subsystem they serve under `flow_control/fc2/`, or in `f
 
 ## Core contracts
 
-### 1. A loop thread and a device thread
+### 1. An actor's resources are reached through its device methods
 
-Coroutines run on the loop thread. Device methods and lifecycle hooks run on the device thread, one at a time. Modules, optimizers and any other state that device methods mutate are touched only there. A rank with no GPU that hosts no actor has only the loop.
+An actor owns its resources: weights, optimizer state and anything else that outlives a call. Its device methods and lifecycle hooks are the only code that uses them, and they run one at a time on the rank's device thread. A resource is therefore never used in two places at once, and no other thread writes it. The rule is about ownership. It covers any state an actor keeps for its device methods, of which modules and optimizers are the usual case. State an actor keeps for its coroutines, such as a client session, stays on the loop thread in the same way.
 
-A coroutine may compute with the tensors it was given. Both threads launch on one CUDA stream, so a returned tensor is valid in any later operation. `await host(t)` reads a value without stopping the loop. `.item()` and `.cpu()` on the loop are correct but stall every coroutine of the rank, and on the hub the ordering for every rank.
+What a device method returns belongs to the coroutine that called it. The coroutine computes with its tensors on the loop thread. Both threads launch on one CUDA stream, so a returned tensor is valid in any later operation. `await host(t)` reads a value without stopping the loop. `.item()` and `.cpu()` on the loop are correct but stall every coroutine of the rank, and on the hub the ordering for every rank.
 
 Grad mode, context variables and other per-thread state do not follow a call to the device thread. A device method takes them as arguments: `DiT._velocity` receives `grad` in its mode.
+
+A rank with no GPU that hosts no actor has only the loop.
 
 ### 2. A device method is plain SPMD code
 
