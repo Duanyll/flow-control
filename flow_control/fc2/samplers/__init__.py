@@ -32,6 +32,8 @@ BUILTINS = (
     "transitions.flash",
     "transitions.differential",
     "trajectories.grid",
+    "trajectories.window",
+    "trajectories.sequential",
 )
 """Implementation modules relative to this package, loaded by `register_builtins()`.
 Predictions come before the transitions that default to them, transitions

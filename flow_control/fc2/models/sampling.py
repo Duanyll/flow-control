@@ -21,8 +21,9 @@ class Sampling(Config):
             raise ValueError(
                 "Sampling needs image_size=(height, width) in pixels to position the latent tokens"
             )
+        # A row that starts inside the schedule says where with its sigma.
         fields = (
-            {"image_size", "noisy_latents"}
+            {"image_size", "noisy_latents", "sigma"}
             | self.dit.get().condition_keys
             | self.sampler.extra_inputs
         )

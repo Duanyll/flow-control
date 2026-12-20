@@ -136,6 +136,13 @@ def _guidance_shorthand(value: object) -> object:
     return value
 
 
+def _stages_shorthand(value: object) -> object:
+    """A bare list is a sequence of stages."""
+    if isinstance(value, list):
+        return {"type": "sequential", "steps": value}
+    return value
+
+
 prediction_registry = Registry("fc2.prediction", base=BasePrediction)
 _Prediction = SerializeAsAny[
     Annotated[BasePrediction, RegistryUnion(prediction_registry, "type")]
@@ -151,6 +158,13 @@ Transition = SerializeAsAny[
     Annotated[BaseTransition, RegistryUnion(transition_registry, "type")]
 ]
 sampler_registry = Registry("fc2.sampler", base=BaseSampler)
-Sampler = SerializeAsAny[
+_Sampler = SerializeAsAny[
     Annotated[BaseSampler, RegistryUnion(sampler_registry, "type")]
+]
+# Like the guidance number, the list names `sequential` only at validation.
+Sampler = Annotated[
+    _Sampler,
+    BeforeValidator(
+        _stages_shorthand, json_schema_input_type=list[_Sampler] | _Sampler
+    ),
 ]

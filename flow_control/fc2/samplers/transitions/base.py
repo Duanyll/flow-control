@@ -72,7 +72,11 @@ class GaussianTransition(BaseTransition):
         return None
 
     def start(self, velocity: Velocity) -> Predict:
-        predict = self.prediction.start(velocity)
+        return self.bind(self.prediction.start(velocity))
+
+    def bind(self, predict: Predict) -> Predict:
+        """The step around a started prediction. Transitions that take turns
+        in one trajectory share its prediction, and so its history."""
 
         async def step(point: Row) -> Tensor:
             if (kappa := self.kappa(point)) is not None:
