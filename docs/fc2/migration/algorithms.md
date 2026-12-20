@@ -40,7 +40,7 @@ An optional adapter for legacy reward servers can live in `rewards/scorers/remot
 | --- | --- | --- |
 | `training/entries/{steps,bulk,lookahead}.py` | Steps, bulk placement changes and one batch of lookahead | Configurable lookahead depth and prompt selection |
 | `training/{plan,update}.py` | Global loss scaling, microbatches and empty participants | Shuffle and expand actual training items per inner epoch. Separate optimizer batch size, rollout batch size and epoch EMA cadence |
-| `training/dynamics/{sft,endpoint,grpo}.py` | SFT, NFT and local Euler GRPO | Share endpoint re-noising and auxiliary predictions. Replay the actual stochastic transition for each recorded step |
+| `training/dynamics/{sft,endpoint,grpo}.py` | SFT, NFT and GRPO, which replays each recorded step by the transition that drew it | Share endpoint re-noising and auxiliary predictions |
 | `training/objectives/{base,nft,ram,awm,weighted_fm,sifr}.py` | NFT inside dynamics | Extract endpoint loss, variant requirements and detached metrics. Add RAM, AWM, weighted flow matching and SIFR |
 | `training/weighting/{timestep,loss,draw}.py` | Logit-normal draws, uniform, sigma-squared and CosMap loss weights | Uniform, mode, power-law, shifted uniform, shifted and plateau logit-normal draws. Random or stratified grid draws, windows and continuous draws |
 | `training/{validation,checkpoint}.py` | Fixed previews in Steps and committed progress with model state | Reuse `inference/generation.py` for initial and periodic multi-variant rollout validation with optional scoring and annotations. Include additional named state in checkpoints |

@@ -18,7 +18,7 @@ One step reads `entry.prompts` distinct rows, the same on every entry. With `pro
 
 Each entry rank admits up to `entry.concurrency` prompts at a time for sampling. `entry.max_in_flight` bounds all unfinished prompt programs on that rank, including scoring for both batches in Lookahead. It defaults to twice `concurrency`. A vision client can separately limit simultaneous HTTP requests per endpoint.
 
-`NftDynamics` samples the `old` variant by default and can delegate the entire sampler. It re-noises endpoints and reads the teacher at update time. `GrpoDynamics` samples locally and records the actual Euler SDE transition, stochastic points and log probabilities for replay. The program can select different SDE settings on different calls.
+`NftDynamics` samples the `old` variant by default and can delegate the entire sampler. It re-noises endpoints and reads the teacher at update time. `GrpoDynamics` samples on the entry's own rank, so the policy must be awake there while sampling. It records each stochastic step with its log probability and the transition that drew it, which replays the step at update time. `rollout_storage_device` (default `cpu`) keeps the recorded steps and conditions in host memory until then. The program can select different SDE settings on different calls.
 
 ## Built-in programs
 
