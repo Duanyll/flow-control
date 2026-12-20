@@ -11,6 +11,7 @@ from pydantic import PositiveInt, model_validator
 
 from flow_control.fc2.data import Plan, Reader, Source
 from flow_control.fc2.data.plans.auto import AutoPlan
+from flow_control.fc2.data.plans.base import PLAN_VERSION
 from flow_control.fc2.observability import events
 from flow_control.fc2.observability.run import Run, observed
 from flow_control.fc2.processors import Processor
@@ -117,7 +118,7 @@ class Steps(Entry):
             plan = dict(
                 size=len(data),
                 batch=self.batch,
-                plan=rollout_seed(0, self.plan.model_dump_json()),
+                plan=rollout_seed(0, PLAN_VERSION, self.plan.model_dump_json()),
                 seed=self.seed,
             )
             step = 0

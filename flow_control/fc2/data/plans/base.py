@@ -12,6 +12,11 @@ from flow_control.utils.registry import Registry, RegistryUnion
 from ..cache.index import IndexEntry
 from ..readers import Reader
 
+PLAN_VERSION = 1
+"""Part of the plan fingerprint a checkpoint stores. Bump it when a plan returns
+another order for the same config, seed and epoch, so that a resume across the
+change is rejected instead of skipping or repeating rows."""
+
 
 class BasePlan(Config, ABC):
     """A pure function of the reader's planning metadata, a seed and an epoch.

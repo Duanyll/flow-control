@@ -2,40 +2,15 @@
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import PositiveInt, field_validator
-from torch import Tensor
 
 from flow_control.fc2.data import Source
-from flow_control.fc2.data.cache.writer import CacheOutput
+from flow_control.fc2.data.cache.writer import CacheOutput, payload
 from flow_control.fc2.observability.run import Run, observed
 from flow_control.fc2.processors import Processor
-from flow_control.fc2.runtime import (
-    Entry,
-    Row,
-    current,
-    entry_registry,
-    for_each,
-    host,
-)
-
-
-async def payload(value: Any) -> Any:
-    """What a cache stores of a row value: plain CPU values, nested conditions
-    included."""
-    if isinstance(value, Tensor):
-        tensor = await host(value)
-        # torch.save serializes the entire storage backing a view. CPU-only
-        # actors can return slices of the same microbatch.
-        if tensor.untyped_storage().nbytes() > tensor.nbytes:
-            return tensor.clone()
-        return tensor
-    if isinstance(value, Row):
-        return {k: await payload(v) for k, v in value.items()}
-    if isinstance(value, tuple):
-        return tuple([await payload(v) for v in value])
-    return value
+from flow_control.fc2.runtime import Entry, current, entry_registry, for_each
 
 
 @entry_registry.register("preprocess")

@@ -7,10 +7,28 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 import torch
+from torch import Tensor
 
-from flow_control.fc2.runtime import Config
+from flow_control.fc2.runtime import Config, Row, host
 
 from .index import IndexEntry, Location, publish, read_entries
+
+
+async def payload(value: Any) -> Any:
+    """What a cache stores of a row value: plain CPU values, nested conditions
+    included."""
+    if isinstance(value, Tensor):
+        tensor = await host(value)
+        # torch.save serializes the entire storage backing a view. CPU-only
+        # actors can return slices of the same microbatch.
+        if tensor.untyped_storage().nbytes() > tensor.nbytes:
+            return tensor.clone()
+        return tensor
+    if isinstance(value, Row):
+        return {k: await payload(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return tuple([await payload(v) for v in value])
+    return value
 
 
 class Backend(Protocol):
