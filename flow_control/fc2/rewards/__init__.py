@@ -28,6 +28,7 @@ BUILTINS = (
     "scorers.clip_image_similarity",
     "scorers.pickscore",
     "scorers.aesthetic",
+    "scorers.geneval.actor",
 )
 """Implementation modules relative to this package, loaded by `register_builtins()`."""
 
