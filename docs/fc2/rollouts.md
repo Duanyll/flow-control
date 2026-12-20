@@ -16,7 +16,7 @@ One step reads `entry.prompts` distinct rows, the same on every entry. With `pro
 - Call `sampled()` once the rest of this prompt's work may overlap a policy update. It releases a sampling slot immediately. Omit the call to keep the slot and the policy version until `run` returns.
 - `advantages(batch)` runs on the gathered numeric columns. Each entry computes the same global result and attaches its own slice.
 
-Each entry rank admits up to `entry.concurrency` prompts at a time for sampling. `entry.max_in_flight` bounds all unfinished prompt programs on that rank, including scoring for both batches in Lookahead. It defaults to twice `concurrency`. A vision client can separately limit simultaneous HTTP requests per endpoint.
+Each entry rank admits up to `entry.concurrency` prompts at a time for sampling. `entry.max_in_flight` bounds all unfinished prompt programs on that rank, including scoring of every batch in flight in Lookahead. It defaults to twice `concurrency`, and in Lookahead to `rollout_lookahead + 1` times `concurrency` when that is more. A vision client can separately limit simultaneous HTTP requests per endpoint.
 
 `NftDynamics` samples the `old` variant by default and can delegate the entire sampler. It re-noises endpoints and reads the teacher at update time. `GrpoDynamics` samples on the entry's own rank, so the policy must be awake there while sampling. It records each stochastic step with its log probability and the transition that drew it, which replays the step at update time. `rollout_storage_device` (default `cpu`) keeps the recorded steps and conditions in host memory until then. The program can select different SDE settings on different calls.
 
@@ -109,16 +109,21 @@ An update's objective is the mean of `loss_weight * loss` over its training rows
 
 ## Scheduling and recovery
 
-`bulk` waits for the sampling placement to be ready, completes all programs inside it, switches back and updates. `lookahead` keeps a fixed placement. To try it, set `entry.type` to `"lookahead"`, remove `entry.placement` and omit top-level `initial` and `placements`. Use a separate checkpoint path.
+`bulk` waits for the sampling placement to be ready, completes all programs inside it, switches back and updates. `lookahead` keeps a fixed placement and samples `entry.rollout_lookahead` batches ahead (N, default 1): it samples batch k + N before it waits for the rewards of batch k, so N batches score while one trains. To try it, set `entry.type` to `"lookahead"`, remove `entry.placement` and omit top-level `initial` and `placements`. Use a separate checkpoint path.
 
-| Prompt batch | Bulk sampling version | Lookahead sampling version | Version before update |
-|---|---|---|---|
-| 0 | 0 | 0 | 0 |
-| 1 | 1 | 0 | 1 |
-| 2 | 2 | 1 | 2 |
+| Prompt batch | Bulk sampling version | Lookahead sampling version, N = 1 | N = 2 | Version before update |
+|---|---|---|---|---|
+| 0 | 0 | 0 | 0 | 0 |
+| 1 | 1 | 0 | 0 | 1 |
+| 2 | 2 | 1 | 0 | 2 |
+| 3 | 3 | 2 | 1 | 3 |
 
-Lookahead starts batch 1 before updating on batch 0. Each rank waits for every local program in batch 1 to signal or return, then joins the batch 0 reward exchange. Batch 1 scores can still be in flight during the update. The entry waits for all ranks before sampling with updated weights.
+Batch k is sampled by version `max(start, k - N)`, where `start` is the step the run starts or resumes from. Its rows carry that as `policy_version`. N = 0 is the schedule of `bulk` under one placement.
+
+Lookahead starts batches 0 to N before updating on batch 0, and batch k + N before updating on batch k. Each rank waits for every local program of the new batch to signal or return, then joins the reward exchange of batch k. Scores of the N batches ahead can still be in flight during the update. The entry waits for all ranks before sampling with updated weights.
+
+Validation runs between two updates, so with N > 0 it overlaps those scores: the programs in flight call the scorers, judges and LLM clients bound under `entry.rollout` and decode with the processor's VAE. `validation.placement` must keep each of them awake on every rank where the job's `initial` placement has it. `LookaheadRollouts.batches` raises otherwise, before the first launch.
 
 After `sampled()`, further policy reads can observe different versions between calls. Finish any reads that require stable weights before signaling. The [runtime](runtime.md) orders sharded forwards with mesh-wide backward and optimizer operations. The program still owns the choice of policy version.
 
-Checkpoints save the policy, completed step, input size, prompt count, seed and fingerprints of the prompt order and rollout config. Resume with `--update 'entry.checkpoint.resume=true'` and increase `entry.steps` if needed. Keep the same input order and recipe. Lookahead discards in-flight work and resamples after restart. Earlier FC2 rollout checkpoints lack the new plan field. When migrating a recipe, move `entry.candidates`, `entry.reward` and `entry.dynamics.sampler` under `entry.rollout` and start a new checkpoint path.
+Checkpoints save the policy, completed step, input size, prompt count, seed and fingerprints of the prompt order and rollout config. Resume with `--update 'entry.checkpoint.resume=true'` and increase `entry.steps` if needed. Keep the same input order and recipe. Lookahead discards the batches in flight and samples each of them again from the committed step, with the restored weights. Earlier FC2 rollout checkpoints lack the new plan field. When migrating a recipe, move `entry.candidates`, `entry.reward` and `entry.dynamics.sampler` under `entry.rollout` and start a new checkpoint path.

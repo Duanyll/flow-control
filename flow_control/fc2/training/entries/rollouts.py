@@ -58,6 +58,8 @@ class BaseRollouts(Entry, ABC):
     """Training rows sharing one backward on each entry."""
     concurrency: PositiveInt = 4
     max_in_flight: PositiveInt | None = None
+    """Unfinished prompt programs an entry admits, scoring included. None
+    takes `default_in_flight`."""
     seed: int = 0
     checkpoint: Checkpoint | None = None
     validation: Validation | None = None
@@ -72,6 +74,11 @@ class BaseRollouts(Entry, ABC):
             return
         variants = validation.variants or (validation.sampling.variant,)
         self.dynamics.validate_validation_variants(policy, variants)
+
+    @property
+    def default_in_flight(self) -> int:
+        """`concurrency` programs that sample and as many that score."""
+        return 2 * self.concurrency
 
     @abstractmethod
     def batches(self, start: int, launch: Launch) -> AsyncIterator[list[Row]]:
@@ -219,7 +226,7 @@ class BaseRollouts(Entry, ABC):
             saves(checkpoint, policy, plan, self.steps) as save,
             asyncio.TaskGroup() as tasks,
         ):
-            capacity = asyncio.Semaphore(self.max_in_flight or 2 * self.concurrency)
+            capacity = asyncio.Semaphore(self.max_in_flight or self.default_in_flight)
             launch = partial(self.start, reader, tasks, capacity)
             async for rows in self.batches(step, launch):
                 await events.step(updates)
