@@ -29,6 +29,8 @@ BUILTINS = (
     "scorers.pickscore",
     "scorers.aesthetic",
     "scorers.geneval.actor",
+    "scorers.hpsv2",
+    "scorers.image_reward",
 )
 """Implementation modules relative to this package, loaded by `register_builtins()`."""
 
