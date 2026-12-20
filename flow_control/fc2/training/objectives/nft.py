@@ -67,6 +67,7 @@ class NftObjective(BaseObjective):
             {
                 "policy_loss": policy.detach(),
                 "kl_loss": kl.detach(),
+                "item_loss": loss.detach(),
                 "old_deviate": (current - old).square().mean().detach(),
             },
         )

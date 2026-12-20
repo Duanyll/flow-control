@@ -6,8 +6,13 @@ from .update import LossOutput, Microbatch, Update, optimize, weighted_sum
 
 BUILTINS = (
     "objectives.nft",
+    "objectives.ram",
+    "objectives.awm",
+    "objectives.weighted_fm",
     "dynamics.endpoint",
     "dynamics.nft",
+    "dynamics.ram",
+    "dynamics.awm",
     "dynamics.grpo",
     "entries.steps",
     "entries.bulk",
