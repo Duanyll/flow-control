@@ -24,6 +24,10 @@ BUILTINS = (
     "scorers.vision",
     "scorers.unified_reward",
     "scorers.rational_rewards",
+    "scorers.clip_score",
+    "scorers.clip_image_similarity",
+    "scorers.pickscore",
+    "scorers.aesthetic",
 )
 """Implementation modules relative to this package, loaded by `register_builtins()`."""
 
