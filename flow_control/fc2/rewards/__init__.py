@@ -22,6 +22,7 @@ from .normalize import BaseNormalize, Normalize, normalize_registry
 BUILTINS = (
     "scorers.brightness",
     "scorers.vision",
+    "scorers.unified_reward",
 )
 """Implementation modules relative to this package, loaded by `register_builtins()`."""
 
