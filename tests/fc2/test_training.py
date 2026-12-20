@@ -20,12 +20,15 @@ def _prepare(path: Path) -> None:
     writer = CacheWriter(path / "cache")
     rng = torch.Generator().manual_seed(134)
     for i in range(5):
+        clean = torch.randn(1, 4, 64, generator=rng)
+        if i % 2:  # a stored (mean, std) posterior, drawn anew in every epoch
+            clean = torch.cat([clean, 0.5 * torch.rand(1, 4, 64, generator=rng)])
         writer.write(
             {
                 "key": str(i),
                 "image_size": (32, 32),
                 "cost": 8,
-                "clean_latents": torch.randn(1, 4, 64, generator=rng),
+                "clean_latents": clean,
                 "prompt_embeds": torch.randn(1, 4, 16, generator=rng),
                 "pooled_prompt_embeds": torch.randn(1, 8, generator=rng),
             }

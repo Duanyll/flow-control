@@ -129,7 +129,12 @@ class Steps(Entry):
 
     async def _run(self, data: Reader, plan: dict[str, int], step: int) -> float | None:
         world = current().world.entries
-        model = self.dynamics.dit.get()
+        dynamics = self.dynamics
+        if self.processor is not None:
+            # The processor knows which of its fields may hold a posterior.
+            fields = self.processor.posterior_fields
+            dynamics = dynamics.model_copy(update={"posterior_fields": fields})
+        model = dynamics.dit.get()
         loss = None
         if self.validation is not None:
             await self.validation.run(step, self._shared(data), start=True)
@@ -140,7 +145,7 @@ class Steps(Entry):
                     rows = self._rows(tasks, data, indices)
                     # FSDP averages across ranks. Use the true global count,
                     # including when the last round has an empty rank.
-                    metrics = await self.dynamics.update(
+                    metrics = await dynamics.update(
                         Update(
                             rows,
                             self.seed,
