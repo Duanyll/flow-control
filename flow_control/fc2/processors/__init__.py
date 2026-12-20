@@ -28,6 +28,8 @@ BUILTINS = (
     "presets.flux2",
     "presets.flux3",
     "presets.ideogram4",
+    "presets.longcat",
+    "presets.zimage",
     "tasks.t2i",
     "tasks.tiled_t2i",
     "tasks.t2i_control",

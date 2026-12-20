@@ -20,6 +20,9 @@ BUILTINS = (
     "arch.qwen.layered",
     "arch.cosmos3.base",
     "arch.flux3",
+    "arch.longcat.base",
+    "arch.longcat.edit",
+    "arch.zimage",
 )
 """Implementation modules relative to this package, loaded by `register_builtins()`."""
 
