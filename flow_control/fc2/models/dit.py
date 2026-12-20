@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from abc import abstractmethod
-from collections.abc import Iterator
 from itertools import groupby
 from pathlib import Path
 from typing import Any, ClassVar, Self
@@ -207,13 +206,6 @@ class DiT(LearnableMixin):
         return self.model_dump(mode="json", exclude={*self.runtime_fields, "learn"}) | {
             "learn": learn.model_dump(mode="json", include={"seed", "trainable_dtype"})
         }
-
-    def cost_test(self) -> Iterator[Row]:
-        """Synthetic training rows of growing `cost`, for the memory probe that
-        sizes a cost budget. Read dimensions from the model's config."""
-        raise NotImplementedError(
-            f"{type(self).__name__} defines no cost_test rows for the memory probe"
-        )
 
     def load(self) -> None:
         mesh = self.mesh

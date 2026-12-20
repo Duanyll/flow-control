@@ -19,6 +19,7 @@ BUILTINS = (
     "vaes.identity",
     "vaes.ideogram4",
     "presets.flux1",
+    "presets.qwen",
     "tasks.t2i",
     "tasks.tiled_t2i",
     "tasks.t2i_control",

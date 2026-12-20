@@ -10,6 +10,9 @@ from .variants import AliasVariant, EmaVariant, FullVariant, VariantsMixin
 BUILTINS = (
     "arch.flux1.base",
     "arch.ideogram4",
+    "arch.qwen.base",
+    "arch.qwen.edit",
+    "arch.qwen.layered",
 )
 """Implementation modules relative to this package, loaded by `register_builtins()`."""
 
