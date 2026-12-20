@@ -1,6 +1,7 @@
 {
   "$schema": "../../schema/fc2.schema.json",
-  // Run with two torchrun ranks. Seed and checkpoints must be shared.
+  // Run with `flow-control fc2-launch`: two ranks. Seed and checkpoints must be shared.
+  "launch": {"devices": 2},
   "sharded": ["policy"],
   "actors": {
     "t5": "t5",

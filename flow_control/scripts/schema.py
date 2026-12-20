@@ -31,7 +31,9 @@ def generate_schemas() -> dict[str, dict]:
     """Return a mapping of config name -> JSON schema dict.
 
     One schema per registered trainer (``trainer_registry``) plus the standalone
-    ``preprocess`` / ``pack`` / ``serve`` / ``reward-server`` configs. ``import_builtin_trainers`` registers the
+    ``preprocess`` / ``pack`` / ``serve`` / ``reward-server`` configs, and ``fc2``: the
+    FC2 ``Runtime`` plus the optional ``launch`` section that only ``fc2-launch``
+    reads. ``import_builtin_trainers`` registers the
     built-ins; any plugin trainers loaded via a config's ``imports`` (see ``run``)
     are already in the registry and get a schema too. Importing a config class
     builds + caches its pydantic core schema, freezing the registry-backed unions,
@@ -39,6 +41,7 @@ def generate_schemas() -> dict[str, dict]:
     """
     from flow_control.data.pack import PackConfig
     from flow_control.fc2 import Runtime, register_builtins
+    from flow_control.scripts.fc2_launch import LaunchConfig
     from flow_control.scripts.preprocess import PreprocessConfig
     from flow_control.scripts.reward_server import RewardServerConfig
     from flow_control.serving.config import ServeConfig
@@ -56,6 +59,7 @@ def generate_schemas() -> dict[str, dict]:
     schemas["reward-server"] = TypeAdapter(RewardServerConfig).json_schema()
     register_builtins()
     schemas["fc2"] = Runtime.model_json_schema()
+    schemas["fc2"]["properties"]["launch"] = LaunchConfig.model_json_schema()
     return {name: _inject_schema_field(schema) for name, schema in schemas.items()}
 
 

@@ -7,8 +7,9 @@ from flow_control.utils.config import add_config_patch_arguments, load_config_fi
 from flow_control.utils.registry import load_plugins
 
 # Subcommands that take a single config file and whose ``run(config)`` consumes
-# the already-loaded dict. ``launch`` also takes a config file but is dispatched
-# specially (it re-spawns subprocesses that re-load the file), so it is not here.
+# the already-loaded dict. ``launch`` and ``fc2-launch`` also take a config file
+# but are dispatched specially (they re-spawn subprocesses that re-load the
+# file), so they are not here.
 CONFIG_COMMAND_MODULES = {
     "fc2": "flow_control.scripts.fc2",
     "preprocess": "flow_control.scripts.preprocess",
@@ -32,6 +33,20 @@ def main():
             "config_path", type=str, help="Path to the configuration file."
         )
         add_config_patch_arguments(sub)
+
+    fc2_launch = subparsers.add_parser(
+        "fc2-launch",
+        help="Run an FC2 config on one node: its `launch` section, then torchrun.",
+    )
+    fc2_launch.add_argument(
+        "config_path", type=str, help="Path to the configuration file."
+    )
+    add_config_patch_arguments(fc2_launch)
+    fc2_launch.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the environment and commands without running them.",
+    )
 
     export_sub = subparsers.add_parser(
         "export", help="Export DCP checkpoints to HuggingFace format."
@@ -259,12 +274,23 @@ def _dispatch(args: argparse.Namespace) -> None:
         _dispatch_lora(args)
         return
 
-    # ``launch`` re-spawns subprocesses that re-load the config file themselves,
-    # so it needs the path and the raw patch args rather than a loaded dict.
+    # ``launch`` and ``fc2-launch`` re-spawn subprocesses that re-load the config
+    # file themselves, so they need the path and the raw patch args rather than
+    # a loaded dict, and they load no plugins.
     if command == "launch":
         from flow_control.scripts.launch import run as run_launch
 
         run_launch(args.config_path, args.config_updates, args.config_removes)
+        return
+    if command == "fc2-launch":
+        from flow_control.scripts.fc2_launch import run as run_fc2_launch
+
+        run_fc2_launch(
+            args.config_path,
+            args.config_updates,
+            args.config_removes,
+            dry_run=args.dry_run,
+        )
         return
 
     config = load_config_file(

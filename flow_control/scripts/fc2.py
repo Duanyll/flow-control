@@ -7,4 +7,7 @@ from flow_control.fc2 import Runtime, register_builtins
 
 def run(config: dict[str, Any]) -> None:
     register_builtins()
-    Runtime.model_validate(config).run()
+    # `launch` belongs to `fc2-launch` (scripts/fc2_launch.py), not the runtime.
+    Runtime.model_validate(
+        {key: value for key, value in config.items() if key != "launch"}
+    ).run()

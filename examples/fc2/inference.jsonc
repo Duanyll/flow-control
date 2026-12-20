@@ -1,6 +1,7 @@
 {
   "$schema": "../../schema/fc2.schema.json",
-  // Launch two torchrun ranks. Rank 0 runs the entry and owns one DiT shard.
+  // Run with `flow-control fc2-launch`: two ranks. Rank 0 runs the entry and owns one DiT shard.
+  "launch": {"devices": 2},
   "entry_ranks": [0],
   "actors": {
     "t5": "t5", "clip": "clip", "vae": "flux1_vae",
