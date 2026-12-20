@@ -23,6 +23,7 @@ BUILTINS = (
     "scorers.brightness",
     "scorers.vision",
     "scorers.unified_reward",
+    "scorers.rational_rewards",
 )
 """Implementation modules relative to this package, loaded by `register_builtins()`."""
 
