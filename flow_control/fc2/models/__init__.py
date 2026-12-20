@@ -9,6 +9,10 @@ from .variants import AliasVariant, EmaVariant, FullVariant, VariantsMixin
 
 BUILTINS = (
     "arch.flux1.base",
+    "arch.flux1.fill",
+    "arch.flux1.kontext",
+    "arch.flux1.d_concat",
+    "arch.flux1.n_concat",
     "arch.ideogram4",
     "arch.qwen.base",
     "arch.qwen.edit",
