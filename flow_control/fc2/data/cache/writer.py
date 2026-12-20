@@ -1,17 +1,22 @@
 """Write a random cache. Every writer owns one part; the leader merges them."""
 
 import hashlib
+import io
 import shutil
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+import lmdb
 import torch
 from torch import Tensor
 
 from flow_control.fc2.runtime import Config, Row, host
 
 from .index import IndexEntry, Location, publish, read_entries
+
+LMDB_MAP_SIZE = 1 << 40
+"""Address space an LMDB environment reserves, which bounds its size, not disk use."""
 
 
 async def payload(value: Any) -> Any:
@@ -31,17 +36,33 @@ async def payload(value: Any) -> Any:
     return value
 
 
-class Backend(Protocol):
-    """Where the payload of one row goes. One instance per writer."""
+def serialize(row: Mapping[str, Any]) -> bytes:
+    """The payload bytes of an LMDB value or a tar member."""
+    buffer = io.BytesIO()
+    torch.save(row, buffer)
+    return buffer.getvalue()
 
+
+class Backend(Protocol):
+    """Where the payload of one row goes. One instance per writer part; parts
+    never share storage, since writers may sit on different nodes."""
+
+    def __init__(self, root: Path, part: int) -> None: ...
     def put(self, key: str, row: dict[str, Any]) -> Location: ...
     def close(self) -> None: ...
 
+    @staticmethod
+    def combine(root: Path) -> None:
+        """Leader, after every part closed and before `meta.json`: make the
+        parts' storage the cache's."""
+        ...
+
 
 class DirectoryBackend:
-    """`rows/<hh>/<key>.pt`, 256 sub-directories by key hash."""
+    """`rows/<hh>/<key>.pt`, 256 sub-directories by key hash. Distinct keys
+    never share a file, so parts already write the published layout."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, part: int) -> None:
         self.root = root
         self._made: set[str] = set()
 
@@ -57,9 +78,66 @@ class DirectoryBackend:
 
     def close(self) -> None: ...
 
+    @staticmethod
+    def combine(root: Path) -> None: ...
 
-BACKENDS = {"directory": DirectoryBackend}
-"""Constructors by `meta.json` backend name, each taking the cache root."""
+
+class LmdbBackend:
+    """`data.mdb` at the root, key to payload bytes. Each part writes its own
+    environment `data-<part>.mdb`: LMDB locks do not hold on network
+    filesystems. `combine` copies the parts into one environment."""
+
+    def __init__(self, root: Path, part: int) -> None:
+        # Unpublished data needs no durability per row; `close` syncs once.
+        self.env = lmdb.open(
+            str(root / f"data-{part}.mdb"),
+            map_size=LMDB_MAP_SIZE,
+            subdir=False,
+            lock=False,
+            sync=False,
+        )
+
+    def put(self, key: str, row: dict[str, Any]) -> Location:
+        data = serialize(row)
+        with self.env.begin(write=True) as txn:
+            txn.put(key.encode(), data)
+        return key
+
+    def close(self) -> None:
+        self.env.sync(True)
+        self.env.close()
+
+    @staticmethod
+    def combine(root: Path) -> None:
+        parts = sorted(root.glob("data-*.mdb"))
+        if len(parts) == 1:
+            # A lone part already is the environment.
+            parts[0].replace(root / "data.mdb")
+            return
+        with lmdb.open(
+            str(root), map_size=LMDB_MAP_SIZE, lock=False, sync=False
+        ) as merged:
+            for path in parts:
+                with (
+                    lmdb.open(
+                        str(path), subdir=False, readonly=True, lock=False
+                    ) as env,
+                    env.begin() as rows,
+                ):
+                    # A transaction per row keeps dirty pages bounded.
+                    for key, data in rows.cursor():
+                        with merged.begin(write=True) as txn:
+                            txn.put(key, data)
+            merged.sync(True)
+        for path in parts:
+            path.unlink()
+
+
+BACKENDS: dict[str, type[Backend]] = {
+    "directory": DirectoryBackend,
+    "lmdb": LmdbBackend,
+}
+"""Backends by `meta.json` name, each constructed with the cache root and a part."""
 
 
 class CacheWriter:
@@ -73,7 +151,7 @@ class CacheWriter:
         self.root.mkdir(parents=True, exist_ok=True)
         self.part = part
         self.backend = backend
-        self._store: Backend | None = BACKENDS[backend](self.root)
+        self._store: Backend | None = BACKENDS[backend](self.root, part)
         self._entries: dict[str, IndexEntry] = {}
 
     def write(self, row: dict[str, Any]) -> None:
@@ -123,29 +201,37 @@ def merge(root: Path, metadata: Mapping[str, Any]) -> list[IndexEntry]:
             f"{len(duplicates)} duplicate keys in {root}, such as {duplicates[:5]}. "
             "Keys must be unique within a cache."
         )
+    BACKENDS[metadata["backend"]].combine(root)
     publish(root, entries, {**metadata, "format": "random"})
     for part in parts:
         part.unlink()
     return entries
 
 
+def empty_directory(path: Path, *, overwrite: bool) -> None:
+    """Make `path` an empty directory, replacing a non-empty one only with `overwrite`."""
+    if path.is_dir() and any(path.iterdir()):
+        if not overwrite:
+            raise FileExistsError(
+                f"Output {path} is not empty. Set overwrite to replace it."
+            )
+        shutil.rmtree(path)
+    path.mkdir(parents=True, exist_ok=True)
+
+
 class CacheOutput(Config):
     """The cache an entry writes."""
 
     path: Path
-    backend: Literal["directory"] = "directory"
+    backend: Literal["directory", "lmdb"] = "directory"
+    """`directory`: one file per row. `lmdb`: one `data.mdb`, fewer files on
+    an object-quota filesystem."""
     overwrite: bool = False
     """Replace a non-empty output directory instead of refusing it."""
 
     def prepare(self) -> None:
         """Leader only, before any writer opens: make `path` an empty directory."""
-        if self.path.is_dir() and any(self.path.iterdir()):
-            if not self.overwrite:
-                raise FileExistsError(
-                    f"Cache output {self.path} is not empty. Set overwrite to replace it."
-                )
-            shutil.rmtree(self.path)
-        self.path.mkdir(parents=True, exist_ok=True)
+        empty_directory(self.path, overwrite=self.overwrite)
 
     def writer(self, part: int = 0) -> CacheWriter:
         return CacheWriter(self.path, part, self.backend)
@@ -165,28 +251,46 @@ if __name__ == "__main__":
         return {"key": key, "cost": cost, "image_size": (8, 8), "x": torch.ones(1, 2)}
 
     with tempfile.TemporaryDirectory() as directory:
-        output = CacheOutput(path=Path(directory, "cache"))
-        output.prepare()
-        # Two owners, as two entry ranks would write, then one leader merge.
-        writers = [output.writer(part) for part in range(2)]
-        for i, key in enumerate(["d", "a", "c", "b"]):
-            writers[i % 2].write(row(key, 10 - i))
-        assert not (output.path / "meta.json").exists()
-        for writer in writers:
-            writer.close()
-        entries = output.publish({"mode": "training"})
-        assert [entry.key for entry in entries] == ["a", "b", "c", "d"]
-        assert not list(output.path.glob("index-*.jsonl"))
-        cache = open_cache(output.path)
-        assert cache.meta["mode"] == "training" and cache.meta["rows"] == 4
-        assert [cache.get(i)["key"] for i in range(4)] == ["a", "b", "c", "d"]
-        assert [entry.cost for entry in cache.entries] == [9, 7, 8, 10]
-        try:
+        for backend in ("directory", "lmdb"):
+            output = CacheOutput(path=Path(directory, backend), backend=backend)
             output.prepare()
-        except FileExistsError as error:
-            print("rejected:", error)
-        else:
-            raise AssertionError("a published cache must not be overwritten silently")
+            # Two owners, as two entry ranks would write, then one leader merge.
+            writers = [output.writer(part) for part in range(2)]
+            for i, key in enumerate(["d", "a", "c", "b"]):
+                writers[i % 2].write(row(key, 10 - i) | {"x": torch.full((1, 2), i)})
+            assert not (output.path / "meta.json").exists()
+            for writer in writers:
+                writer.close()
+            entries = output.publish({"mode": "training"})
+            assert [entry.key for entry in entries] == ["a", "b", "c", "d"]
+            assert not list(output.path.glob("index-*.jsonl"))
+            assert not list(output.path.glob("data-*.mdb"))
+            cache = open_cache(output.path)
+            assert cache.meta["mode"] == "training" and cache.meta["rows"] == 4
+            assert cache.meta["backend"] == backend
+            assert [cache.get(i)["key"] for i in range(4)] == ["a", "b", "c", "d"]
+            assert [int(cache.get(i)["x"][0, 0]) for i in range(4)] == [1, 3, 2, 0]
+            assert [entry.cost for entry in cache.entries] == [9, 7, 8, 10]
+            cache.close()
+            try:
+                output.prepare()
+            except FileExistsError as error:
+                print("rejected:", error)
+            else:
+                raise AssertionError("a published cache must not be overwritten")
+
+        # A lone LMDB writer publishes its own part as the cache.
+        lone = CacheWriter(Path(directory, "lone"), backend="lmdb")
+        lone.write(row("only", 1))
+        lone.finish({})
+        assert sorted(p.name for p in lone.root.iterdir()) == [
+            "data.mdb",
+            "index.jsonl",
+            "meta.json",
+        ]
+        cache = open_cache(lone.root)
+        assert cache.get(0)["key"] == "only"
+        cache.close()
 
         # The same key from two owners is found at the merge.
         clash = CacheOutput(path=Path(directory, "clash"))
@@ -201,4 +305,4 @@ if __name__ == "__main__":
         else:
             raise AssertionError("duplicate keys across parts must be rejected")
         assert not (clash.path / "meta.json").exists()
-    print("[green]parts merge into one cache; meta.json marks it complete[/green]")
+    print("[green]directory and LMDB parts merge into one cache[/green]")
