@@ -17,7 +17,7 @@ from pydantic import (
 from torch import Tensor
 
 from flow_control.fc2.llm import LLMClient
-from flow_control.fc2.models.latents import pack, sample_posterior, unpack
+from flow_control.fc2.models.latents import pack, sample_posteriors, unpack
 from flow_control.fc2.runtime import ActorName, Binding, Config, Row, current, upload
 from flow_control.utils.registry import Registry, RegistryUnion
 from flow_control.utils.resize import (
@@ -239,15 +239,7 @@ class BaseProcessor(Config, ABC):
     def resample(self, row: Row, generator: torch.Generator) -> Row:
         """Draw every stored posterior once. Call per use of a cached row, with
         a generator on the row's device keyed by the use."""
-
-        def draw(value: Any) -> Any:
-            if isinstance(value, Tensor):
-                return sample_posterior(value, generator)
-            if isinstance(value, tuple):
-                return tuple(draw(item) for item in value)
-            return value
-
-        return row | {k: draw(row[k]) for k in self.posterior_fields if k in row}
+        return sample_posteriors(row, self.posterior_fields, generator)
 
     def initialize_latents(self, row: Row, seed: int) -> Row:
         return row | {"noisy_latents": self.preset.noise(row["image_size"], seed)}

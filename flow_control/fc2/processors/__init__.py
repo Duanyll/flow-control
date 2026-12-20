@@ -12,6 +12,10 @@ from .base import (
 BUILTINS = (
     "encoders.clip_t5",
     "vaes.flux1",
+    "vaes.flux2",
+    "vaes.qwen",
+    "vaes.identity",
+    "vaes.ideogram4",
     "presets.flux1",
     "tasks.t2i",
 )

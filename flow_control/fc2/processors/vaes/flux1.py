@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 from torch import Tensor
 
+from flow_control.fc2.models.frozen import FrozenModel
 from flow_control.fc2.models.loader import ModelLoader
 from flow_control.fc2.runtime import actor_registry
 
@@ -14,7 +15,7 @@ if TYPE_CHECKING:
 
 
 @actor_registry.register("flux1_vae")
-class Flux1VAE(VAE):
+class Flux1VAE(FrozenModel, VAE):
     type: Literal["flux1_vae"] = "flux1_vae"
     loader: ModelLoader = ModelLoader(
         pretrained_model_id="black-forest-labs/FLUX.1-dev", subfolder="vae"

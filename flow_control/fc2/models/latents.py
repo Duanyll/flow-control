@@ -1,8 +1,13 @@
 """The packed latent layout that DiT actors, presets and objectives share."""
 
+from collections.abc import Iterable
+from typing import Any
+
 import torch
 from einops import rearrange
 from torch import Tensor
+
+from flow_control.fc2.runtime import Row
 
 
 def pack(latents: Tensor, patch: int) -> Tensor:
@@ -40,6 +45,26 @@ def sample_posterior(latents: Tensor, generator: torch.Generator) -> Tensor:
     return mean + std * eps
 
 
+def sample_posteriors(
+    row: Row, fields: Iterable[str], generator: torch.Generator
+) -> Row:
+    """Draw every stored posterior among `fields` once, in order. Call per use
+    of a cached row, with a generator on the row's device keyed by the use.
+
+    A tuple, such as `reference_latents`, is drawn element by element. Fields
+    the row lacks are skipped.
+    """
+
+    def draw(value: Any) -> Any:
+        if isinstance(value, Tensor):
+            return sample_posterior(value, generator)
+        if isinstance(value, tuple):
+            return tuple(draw(item) for item in value)
+        return value
+
+    return row | {key: draw(row[key]) for key in fields if key in row}
+
+
 if __name__ == "__main__":
     from rich import print
 
@@ -56,4 +81,25 @@ if __name__ == "__main__":
     assert draw.shape == (1, 4, 8) and torch.equal(draw, again)
     assert 0.3 < draw.std().item() < 0.7 and abs(draw.mean().item() - 3) < 0.3
     assert sample_posterior(draw, torch.Generator()) is draw
-    print("[green]pack/unpack round trip and seeded posterior draw ok[/green]")
+
+    # Fields draw in the order given, a tuple element by element; a drawn
+    # field, an unlisted one and a missing one are left as they are.
+    stored = Row(
+        clean_latents=posterior,
+        reference_latents=(posterior * 2, draw, posterior),
+        other=posterior,
+    )
+    fields = ("clean_latents", "reference_latents", "absent")
+    drawn = sample_posteriors(stored, fields, torch.Generator().manual_seed(1))
+    generator = torch.Generator().manual_seed(1)
+    expected = [sample_posterior(posterior, generator)]
+    expected += [sample_posterior(posterior * 2, generator), draw]
+    expected += [sample_posterior(posterior, generator)]
+    assert torch.equal(drawn["clean_latents"], expected[0])
+    assert all(
+        torch.equal(a, b)
+        for a, b in zip(drawn["reference_latents"], expected[1:], strict=True)
+    )
+    assert drawn["other"] is posterior and "absent" not in drawn
+    assert stored["clean_latents"] is posterior  # the stored row is unchanged
+    print("[green]pack/unpack round trip and seeded posterior draws ok[/green]")

@@ -1,24 +1,30 @@
 """What every image autoencoder exports. Images of one shape share a forward."""
 
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from typing import Literal
 
 import torch
+from pydantic import PositiveInt
 from torch import Tensor
 
-from flow_control.fc2.models.frozen import FrozenModel
-from flow_control.fc2.runtime import op, rpc
+from flow_control.fc2.runtime import Actor, op, rpc
 from flow_control.utils.tensor import ensure_alpha_channel, remove_alpha_channel
 
 PosteriorMode = Literal["mode", "distribution"]
 """`mode` returns the posterior mean. `distribution` returns the mean and the
 standard deviation stacked on the first dimension, so that each use of a cached
-row can draw its own latent with `models.latents.sample_posterior`. A VAE whose
+row can draw its own latent with `models.latents.sample_posteriors`. A VAE whose
 standard deviation vanishes in its dtype returns the mean for both."""
 
 
-class VAE(FrozenModel):
-    """Pixels in `[0, 1]` to normalized latents and back."""
+class VAE(Actor, ABC):
+    """Pixels in `[0, 1]` to normalized latents and back.
+
+    An autoencoder with a network subclasses `FrozenModel, VAE`; one without
+    weights, such as a pixel-space identity, subclasses `VAE` alone.
+    """
+
+    micro_batch_size: PositiveInt = 1
 
     @property
     def in_channels(self) -> int:
