@@ -76,7 +76,7 @@ class BasePreset(Config, ABC):
     task_defaults: ClassVar[Mapping[str, Any]] = {}
     """Values this release gives to task options the config leaves unset, such
     as `save_negative` for a model guided with true CFG. A task takes the keys
-    it declares as fields."""
+    it declares as fields; a key no registered task declares is rejected."""
     default_actors: ClassVar[Mapping[str, Mapping[str, Any]]] = {}
     """The actor declarations this release expects, by default binding name:
     which encoder and VAE, from which repository, with which options. A job's
@@ -242,6 +242,15 @@ class BaseProcessor(Config, ABC):
         if not isinstance(data, Mapping) or "preset" not in data:
             return data
         preset = _preset_adapter().validate_python(data["preset"])
+        known = set(cls.model_fields).union(
+            *(task.model_fields for task in task_registry.members().values())
+        )
+        if unknown := [key for key in preset.task_defaults if key not in known]:
+            tag = preset.model_dump(include={"type"}).get("type", type(preset).__name__)
+            raise ValueError(
+                f"Preset {tag!r} gives task_defaults {', '.join(map(repr, unknown))}, "
+                "a field of no registered task"
+            )
         defaults = {
             key: value
             for key, value in preset.task_defaults.items()
@@ -372,10 +381,29 @@ if __name__ == "__main__":
         async def prepare_inference_row(self, row: Row) -> Row:
             return row
 
+    @package.task_registry.register("toy_edit")
+    class _ToyEdit(_ToyTask):
+        task: Literal["toy_edit"] = "toy_edit"
+        max_reference_images: int = 0
+
     # The release default fills an option the config leaves unset, an explicit
-    # value wins, and a default for a field this task lacks is ignored.
+    # value wins, and a default for a field this task lacks is ignored when
+    # another registered task declares it.
     task = _ToyTask.model_validate({"preset": "toy"})
     assert task.save_negative and not hasattr(task, "max_reference_images")
+    assert _ToyEdit.model_validate({"preset": "toy"}).max_reference_images == 3
+
+    @package.preset_registry.register("toy_typo")
+    class _Typo(_ToyPreset):
+        type: Literal["toy_typo"] = "toy_typo"
+        task_defaults: ClassVar[Mapping[str, Any]] = {"max_refrence_images": 3}
+
+    try:
+        _ToyEdit.model_validate({"preset": "toy_typo"})
+    except ValueError as error:
+        assert "'toy_typo'" in str(error) and "'max_refrence_images'" in str(error)
+    else:
+        raise AssertionError("a task default no task declares must be rejected")
     explicit = _ToyTask.model_validate({"preset": "toy", "save_negative": False})
     assert not explicit.save_negative
     again = _ToyTask.model_validate(explicit.model_dump(mode="json"))

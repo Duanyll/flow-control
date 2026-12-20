@@ -23,6 +23,8 @@ BUILTINS = (
     "tasks.tiled_t2i",
     "tasks.t2i_control",
     "tasks.inpaint",
+    "tasks.tie",
+    "tasks.qwen_layered",
 )
 """Implementation modules relative to this package, loaded by `register_builtins()`.
 Encoders and VAEs come before the presets that bind them."""
