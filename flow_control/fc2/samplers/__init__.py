@@ -26,6 +26,11 @@ BUILTINS = (
     "predictions.cfg",
     "predictions.momentum",
     "transitions.euler",
+    "transitions.ddim",
+    "transitions.cps",
+    "transitions.dance",
+    "transitions.flash",
+    "transitions.differential",
     "trajectories.grid",
 )
 """Implementation modules relative to this package, loaded by `register_builtins()`.
