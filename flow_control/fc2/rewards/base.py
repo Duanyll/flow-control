@@ -2,17 +2,46 @@
 
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
-from typing import Annotated, Literal
+from collections.abc import Awaitable, Sequence
+from contextvars import ContextVar
+from typing import Annotated, Literal, Protocol
 
 import torch
-from pydantic import BeforeValidator, Field, PositiveInt, SerializeAsAny
+from pydantic import AfterValidator, BeforeValidator, PositiveInt, SerializeAsAny
 from torch import Tensor
 
 from flow_control.fc2.runtime import Actor, ActorName, Config, Row, host, op, rpc
 from flow_control.utils.registry import Registry, RegistryUnion
 
 from .normalize import IdentityNormalize, Normalize
+
+
+class RequestRecorder(Protocol):
+    """Stamps reward requests: `on_submit` as one is issued, `on_done` with
+    its index once it returned or raised."""
+
+    def on_submit(self) -> int: ...
+
+    def on_done(self, index: int) -> None: ...
+
+
+reward_requests: ContextVar[RequestRecorder | None] = ContextVar(
+    "reward_requests", default=None
+)
+"""The recorder of the current prompt program, set by the entry around it.
+`score_all` records each scorer call and `preference` each judge order."""
+
+
+async def recorded[T](request: Awaitable[T]) -> T:
+    """Await one reward request, stamped by the current recorder if there is one."""
+    recorder = reward_requests.get()
+    if recorder is None:
+        return await request
+    index = recorder.on_submit()
+    try:
+        return await request
+    finally:
+        recorder.on_done(index)
 
 
 class BaseScorer(Config, ABC):
@@ -157,11 +186,24 @@ def _scorers(value: object) -> object:
     return value if isinstance(value, (list, tuple)) else (value,)
 
 
-_Components = Annotated[tuple[Scorer, ...], Field(min_length=1)]
+def _unique_labels(scorers: tuple[BaseScorer, ...]) -> tuple[BaseScorer, ...]:
+    labels = [scorer.label for scorer in scorers]
+    for label in labels:
+        if labels.count(label) > 1:
+            raise ValueError(
+                f"Two scorers are labelled {label!r}; give one a distinct `name`."
+            )
+    return scorers
+
+
+_Components = tuple[Scorer, ...]
 Scorers = Annotated[
     _Components,
     BeforeValidator(_scorers, json_schema_input_type=Scorer | _Components),
+    AfterValidator(_unique_labels),
 ]
+"""One scorer or a list of them, possibly empty. Components concatenate in
+list order and labels are unique."""
 
 
 def component_labels(scorers: Sequence[BaseScorer]) -> tuple[str, ...]:
@@ -181,9 +223,9 @@ async def score_all(
     scorers: Sequence[BaseScorer], row: Row
 ) -> tuple[tuple[float, ...], tuple[float, ...]]:
     """Raw and normalized components of every scorer for one candidate, in
-    declaration order. The scorers run concurrently."""
+    declaration order. The scorers run concurrently, each call one request."""
     async with asyncio.TaskGroup() as tasks:
-        jobs = [tasks.create_task(scorer.score(row)) for scorer in scorers]
+        jobs = [tasks.create_task(recorded(scorer.score(row))) for scorer in scorers]
     raw: list[float] = []
     normalized: list[float] = []
     for scorer, job in zip(scorers, jobs, strict=True):
@@ -242,10 +284,34 @@ if __name__ == "__main__":
             await asyncio.sleep(0.01 * float(3 - row["value"]))  # out of order
             return 2 * float(row["value"])
 
+    class _Recorder:
+        def __init__(self) -> None:
+            self.done: list[int | None] = []
+
+        def on_submit(self) -> int:
+            self.done.append(None)
+            return len(self.done) - 1
+
+        def on_done(self, index: int) -> None:
+            self.done[index] = index
+
     class _Check(Entry):
         async def main(self) -> None:
-            scorers = TypeAdapter(package.Scorers).validate_python(
-                [{"type": "actor", "actor": "pair", "weight": 0.5}, "pair", "_double"]
+            components = TypeAdapter(package.Scorers)
+            # Labels must be unique: an actor scorer is labelled by its actor.
+            try:
+                components.validate_python(["pair", {"type": "actor", "actor": "pair"}])
+            except ValueError as error:
+                assert "labelled 'pair'" in str(error), error
+            else:
+                raise AssertionError("two scorers labelled 'pair' must be rejected")
+            assert components.validate_python([]) == ()
+            scorers = components.validate_python(
+                [
+                    {"type": "actor", "actor": "pair", "weight": 0.5},
+                    {"type": "actor", "actor": "pair", "name": "own"},
+                    "_double",
+                ]
             )
             assert [type(s).__name__ for s in scorers[:2]] == ["ActorScorer"] * 2
             scorers = (
@@ -266,13 +332,27 @@ if __name__ == "__main__":
             rows = [
                 Row(value=torch.tensor(float(v)), other="kept here") for v in (1, 2)
             ]
+            recorder = _Recorder()
+
+            async def recording(
+                row: Row,
+            ) -> tuple[tuple[float, ...], tuple[float, ...]]:
+                package.reward_requests.set(recorder)
+                return await package.score_all(scorers, row)
+
             results = await asyncio.gather(
-                *(package.score_all(scorers, row) for row in rows)
+                recording(rows[0]), package.score_all(scorers, rows[1])
             )
             assert results[0] == ((1, -1, 1, -1, 2), (0.5, -0.5, 2, 0, 2)), results
             assert results[1][0] == (2, -2, 2, -2, 4)
             # Both rows and both scorers that bind the actor shared one batch.
             assert batches == [4], batches
+            # One request per scorer call, only where the recorder was set.
+            assert recorder.done == [0, 1, 2], recorder.done
+            assert package.reward_requests.get() is None
 
     Runtime(actors={"pair": _Pair()}, entry=_Check(), device="cpu").run()
-    print("[green]scorers: labels, weights, normalization and shared batches[/green]")
+    print(
+        "[green]scorers: unique labels, weights, normalization, shared batches"
+        " and recorded requests[/green]"
+    )

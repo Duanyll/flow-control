@@ -21,11 +21,12 @@ from ..base import BaseRolloutProgram, SampleOne, rollout_seed
 
 class CandidateRolloutProgram(BaseRolloutProgram):
     candidates: PositiveInt = 2
-    reward: Scorers | None
+    reward: Scorers = ()
+    """Scorers of every candidate on its own."""
 
     @property
     def scorers(self) -> tuple[BaseScorer, ...]:
-        return self.reward or ()
+        return self.reward
 
     @property
     def labels(self) -> tuple[str, ...]:

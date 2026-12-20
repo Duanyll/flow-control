@@ -1,7 +1,9 @@
 """Independent samples and one or more scalar rewards per image."""
 
 import asyncio
-from typing import Literal
+from typing import Literal, Self
+
+from pydantic import model_validator
 
 from flow_control.fc2.processors import BaseProcessor
 from flow_control.fc2.rewards import Scorers
@@ -15,6 +17,12 @@ from .candidates import CandidateRolloutProgram, decoded
 class PointwiseRolloutProgram(CandidateRolloutProgram):
     type: Literal["pointwise"] = "pointwise"
     reward: Scorers
+
+    @model_validator(mode="after")
+    def _has_scorers(self) -> Self:
+        if not self.reward:
+            raise ValueError("`pointwise` needs at least one scorer in `reward`.")
+        return self
 
     async def evaluate(
         self, draws: list[asyncio.Task[Row]], processor: BaseProcessor, seed: int

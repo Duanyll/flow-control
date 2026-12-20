@@ -71,6 +71,8 @@ class BaseRolloutProgram(Config, ABC):
 
     @property
     def advantage_fields(self) -> tuple[str, ...]:
+        """Numeric scalar row fields `advantages` reads from `batch.fields`.
+        They travel with the rewards as float32 columns."""
         return self.advantage.fields
 
     def advantages(self, batch: RewardBatch) -> Advantages:

@@ -22,7 +22,9 @@ Each entry rank admits up to `entry.concurrency` prompts at a time for sampling.
 
 ## Built-in programs
 
-`pointwise` starts decoding and scoring each candidate as soon as its sample arrives. `round_robin` starts a game as soon as both images are ready. Both programs call `sampled()` after the last draw and return rows in draw order. `reward` accepts an image reward actor name, one scorer, or a list of scorers. A component's weight controls its contribution to the estimate. See [LLM clients and rewards](llm.md) for vision setup.
+`pointwise` starts decoding and scoring each candidate as soon as its sample arrives. `round_robin` starts a game as soon as both images are ready. Both programs call `sampled()` after the last draw and return rows in draw order. `reward` accepts an image reward actor name, one scorer, or a list of scorers. `pointwise` needs at least one scorer and `round_robin` none. A component's weight controls its contribution to the estimate. See [LLM clients and rewards](llm.md) for vision setup.
+
+A scorer's label is its `name`, else the actor's name for an actor scorer, else its type tag. Two scorers of one program cannot share a label. A scorer with one component logs it under its label, one with several as `<label>/<component>`.
 
 To compare candidates, replace `entry.rollout` in the NFT example with the following object. Add a vision client actor named `judge` to the sample placement. The model must accept two images.
 
@@ -39,7 +41,9 @@ To compare candidates, replace `entry.rollout` in the NFT example with the follo
 }
 ```
 
-Each candidate meets its two neighbors on a seeded random cycle. Omit `opponents` for all pairs. With both orders enabled, the score for A is `(p(A,B) + 1 - p(B,A)) / 2`. The mean win rate precedes the optional pointwise columns. `VisionJudge.prepare` encodes each image once per group.
+Each candidate meets `opponents / 2` neighbors on either side of a random cycle, seeded per step and prompt, so here its two neighbors. Omit `opponents` for all pairs. With both orders enabled, the preference for A is `(p(A,B) + 1 - p(B,A)) / 2`. A candidate's win rate is `(0.5 + wins) / (games + 1)`: a tie with itself counts as half a game, so over all pairs it is the mean of the win matrix with 0.5 on the diagonal. The win rate precedes the optional pointwise columns. `VisionJudge.prepare` encodes each image once per group.
+
+A recorder in the context variable `reward_requests` of `rewards/base.py` stamps the reward requests of the prompt program it is set around (`on_submit` returns an index, `on_done` takes it). `score_all` records each scorer call and `preference` each judge order as one request, so a game with `swap_orders` is two. A custom program that calls a scorer or judge directly wraps the call in `recorded`. FC1 recorded only remote requests; FC2 records every call, including those an actor scorer serves from a local model.
 
 ## Custom programs
 
@@ -91,7 +95,9 @@ The entries exchange their numeric tables with `world.entries.gather`. A prompt 
 | `global` | Standardize the weighted sum over the batch. |
 | `gdpo` | Standardize each column within each prompt, combine by weight and standardize over the batch. The two examples explicitly select this to retain the original FC2 convention. |
 
-Each standard deviation uses population variance and adds `eps` (default 0.0001). A custom estimator can declare `fields` or a program can override `advantage_fields` to include scalar flags. Its `Advantages` holds one value per returned row and optional loss weights in [0, 1].
+Each standard deviation uses population variance and adds `eps` (default 0.0001). FC1's `advantage`, `use_global_std` and `eps` options of `pointwise` and `round_robin` move into the estimator: `"advantage": "gdpo"` stays as it is, and `"advantage": "per_prompt", "use_global_std": false, "eps": 0.01` becomes `"advantage": {"type": "per_prompt", "use_global_std": false, "eps": 0.01}`.
+
+A custom estimator can declare `fields` or a program can override `advantage_fields` to include numeric scalar row fields. They travel with the rewards as float32 columns, where FC1 gathered any Python value. Its `Advantages` holds one value per returned row and optional loss weights of the same shape in [0, 1]; other loss weights are rejected.
 
 An update's objective is the mean of `loss_weight * loss` over its training rows on all entries. Every training row of a candidate (an endpoint timestep, a replayed step) carries the candidate's full `loss_weight`. An advantage of zero can still produce a reconstruction or KL gradient. Zero-weight rows remain in the statistics and denominator and skip the training forward. Omit an opponent from the returned rows to exclude it from both. An all-zero-weight batch still takes an optimizer step, which can apply momentum or weight decay.
 
