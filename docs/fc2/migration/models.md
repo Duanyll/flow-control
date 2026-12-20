@@ -8,7 +8,7 @@ Each family can move independently once its required task and encoder interfaces
 
 | FC1 source | FC2 destination | Present and remaining work |
 |---|---|---|
-| `adapters/{base,batching}.py` | `models/dit.py` | Keep `DiT` and `DenseDiT` here. Move the existing `Sampling` coroutine to `models/sampling.py`. |
+| `adapters/{base,batching}.py` | `models/dit.py`, `models/sampling.py` | `DiT` and `DenseDiT` live in `models/dit.py`, the `Sampling` coroutine in `models/sampling.py`. |
 | `utils/hf_model.py` | `models/loader.py`, `models/loading/{transformers,fp8}.py` | Fresh HF modules and diffusers meta construction work. Add Transformers skeletons, custom constructors and row-scaled FP8 dequantization where needed. Keep immutable files shared and live weights actor-owned. |
 | `adapters/{variants,weights}.py` | `models/{variants,slots}.py`, `models/export/lora.py` | LoRA, extra modules, full weights, aliases and EMA exist. Add portable LoRA export and verify round trips through FC1 safetensors. |
 | `adapters/parallelize.py` | `models/parallelize.py`, `models/blocks/{checkpoint,compile}.py` | Keep seed DCP and FSDP2. Add per-family block discovery, attention backend selection, selective checkpointing, dynamic dimensions and per-block compilation. Check variant selection during recomputation. |
@@ -20,7 +20,7 @@ Preserving the exact device-map execution model would require separate process a
 
 ## Architecture ports
 
-Targets below are under `models/arch/`. Move current `models/flux1.py` and `models/ideogram4.py` when adding siblings.
+Targets below are under `models/arch/`. FLUX.1 is in `flux1/base.py` and Ideogram 4 in `ideogram4.py`.
 Keep the model construction hook, condition keys, layout grouping and valid padding inputs with each architecture.
 
 | Family | Destination | First integration check |

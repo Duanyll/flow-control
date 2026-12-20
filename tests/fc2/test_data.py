@@ -12,13 +12,11 @@ import torch
 from PIL import Image
 from torch import Tensor, nn
 
+from flow_control.fc2 import register_builtins
 from flow_control.fc2.data import CacheSource, PlainDirectorySource
-from flow_control.fc2.processors import (
-    CLIPTextEncoder,
-    Flux1VAE,
-    T5TextEncoder,
-    TextEncoder,
-)
+from flow_control.fc2.processors.encoders.base import TextEncoder
+from flow_control.fc2.processors.encoders.clip_t5 import CLIPTextEncoder, T5TextEncoder
+from flow_control.fc2.processors.vaes.flux1 import Flux1VAE
 from flow_control.fc2.runtime import Row, Runtime
 
 
@@ -64,6 +62,7 @@ def tiny_encoders(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _preprocess(path: Path) -> Runtime:
+    register_builtins()  # the preset and the task register from their own modules
     return Runtime.model_validate(
         {
             "device": "cpu",

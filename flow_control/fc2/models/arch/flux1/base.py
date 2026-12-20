@@ -10,8 +10,8 @@ from torch import Tensor
 
 from flow_control.fc2.runtime import Row, actor_registry
 
-from .dit import DenseDiT, _batch
-from .loader import ModelLoader
+from ...dit import DenseDiT, collate
+from ...loader import ModelLoader
 
 _LORA_TARGETS = (
     "attn.to_k",
@@ -77,7 +77,7 @@ class Flux1DiT(DenseDiT):
         model = self.selected_model
         dtype = x.dtype
         first = rows[0]
-        text = _batch(rows, "prompt_embeds", dtype)
+        text = collate(rows, "prompt_embeds", dtype)
         txt_ids = first.get("txt_ids")
         if txt_ids is None:
             txt_ids = text.new_zeros((text.shape[1], 3))
@@ -101,7 +101,7 @@ class Flux1DiT(DenseDiT):
             hidden_states=x,
             timestep=sigma.to(dtype),
             guidance=guidance,
-            pooled_projections=_batch(rows, "pooled_prompt_embeds", dtype),
+            pooled_projections=collate(rows, "pooled_prompt_embeds", dtype),
             encoder_hidden_states=text,
             txt_ids=txt_ids.to(dtype=dtype),
             img_ids=img_ids.to(dtype=dtype),

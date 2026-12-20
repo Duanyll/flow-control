@@ -1,4 +1,4 @@
-"""Image tasks, model presets and named encoder actors."""
+"""Task and preset contracts. Implementations register from the modules in `BUILTINS`."""
 
 from .base import (
     BasePreset,
@@ -8,21 +8,22 @@ from .base import (
     preset_registry,
     task_registry,
 )
-from .encoders import CLIPTextEncoder, Flux1VAE, T5TextEncoder, TextEncoder
-from .presets import Flux1Preset
-from .tasks import TextToImageProcessor
+
+BUILTINS = (
+    "encoders.clip_t5",
+    "vaes.flux1",
+    "presets.flux1",
+    "tasks.t2i",
+)
+"""Implementation modules relative to this package, loaded by `register_builtins()`.
+Encoders and VAEs come before the presets that bind them."""
 
 __all__ = [
+    "BUILTINS",
     "BasePreset",
     "BaseProcessor",
-    "CLIPTextEncoder",
-    "Flux1Preset",
-    "Flux1VAE",
     "Preset",
     "Processor",
-    "T5TextEncoder",
-    "TextEncoder",
-    "TextToImageProcessor",
     "preset_registry",
     "task_registry",
 ]

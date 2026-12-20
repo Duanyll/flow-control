@@ -11,14 +11,14 @@ from flow_control.fc2.models import (
     AliasVariant,
     DiT,
     EmaVariant,
-    Flux1DiT,
     FullVariant,
-    Ideogram4DiT,
     Learning,
     LoRAVariant,
     ModelLoader,
     Sampling,
 )
+from flow_control.fc2.models.arch.flux1.base import Flux1DiT
+from flow_control.fc2.models.arch.ideogram4 import Ideogram4DiT
 from flow_control.fc2.runtime import ActorName, Binding, Entry, Row, Runtime, switch
 from flow_control.fc2.samplers import (
     CfgPrediction,
@@ -193,11 +193,8 @@ def test_flux_velocity_and_update_after_sleep(tmp_path: Path) -> None:
                 "ema": EmaVariant(decay=0.5),
                 "ref": AliasVariant(of="base"),
             },
-            learn=Learning(
-                lr_decay=0.8,
-                gradient_checkpointing=checkpointing,
-                trainable_dtype=torch.float32,
-            ),
+            learn=Learning(lr_decay=0.8, trainable_dtype=torch.float32),
+            gradient_checkpointing="block" if checkpointing else "none",
             micro_batch_size=3,
         )
         return Runtime(

@@ -1,33 +1,180 @@
 """Tasks select row fields. Presets implement the conventions of a model release."""
 
+import asyncio
 from abc import ABC, abstractmethod
-from typing import Annotated, Any
+from collections.abc import Mapping, Sequence
+from functools import cache
+from typing import Annotated, Any, ClassVar, Literal, Self
 
-from pydantic import SerializeAsAny
+import torch
+from pydantic import (
+    Field,
+    PositiveInt,
+    SerializeAsAny,
+    TypeAdapter,
+    model_validator,
+)
 from torch import Tensor
 
-from flow_control.fc2.runtime import Binding, Config, Row
+from flow_control.fc2.llm import LLMClient
+from flow_control.fc2.models.latents import pack, sample_posterior, unpack
+from flow_control.fc2.runtime import ActorName, Binding, Config, Row, current, upload
 from flow_control.utils.registry import Registry, RegistryUnion
+from flow_control.utils.resize import (
+    ResolutionList,
+    resize_to_closest_resolution,
+    resize_to_multiple_of,
+)
+
+from .prompts.enhance import chat
+from .vaes.base import VAE, PosteriorMode
 
 
 class BasePreset(Config, ABC):
-    """Operations shared across image tasks using the same weights."""
+    """Operations shared across image tasks using the same weights.
+
+    A family declares its encoder bindings and overrides the defaults below.
+    Geometry equals the DiT's. Tasks call these methods, not the bound actors.
+    """
+
+    vae: ActorName[VAE] = Field(default="vae", validate_default=True)
+
+    vae_scale_factor: PositiveInt = 8
+    patch_size: PositiveInt = 2
+    latent_channels: PositiveInt = 16
+    initial_noise_scale: float = 1.0
+    """Start sampling below the training noise level when a release does."""
+
+    resize_mode: Literal["list", "multiple_of"] = "multiple_of"
+    preferred_resolutions: ResolutionList = []
+    default_resolution: tuple[int, int] = (1024, 1024)
+    """Height and width of an inference row that names no `image_size`."""
+    multiple_of: PositiveInt = 32
+    total_pixels: int = 0
+    no_upscale: bool = False
+
+    target_posterior: PosteriorMode = "distribution"
+    """How `clean_latents` are stored."""
+    condition_posterior: PosteriorMode = "mode"
+    """How references, controls and other VAE-encoded conditions are stored."""
+
+    task_defaults: ClassVar[Mapping[str, Any]] = {}
+    """Values this release gives to task options the config leaves unset, such
+    as `save_negative` for a model guided with true CFG. A task takes the keys
+    it declares as fields."""
+    default_actors: ClassVar[Mapping[str, Mapping[str, Any]]] = {}
+    """The actor declarations this release expects, by default binding name:
+    which encoder and VAE, from which repository, with which options. A job's
+    `actors` section states them; examples and checks copy them from here."""
+
+    @model_validator(mode="after")
+    def _check_resolutions(self) -> Self:
+        if self.resize_mode == "list" and not self.preferred_resolutions:
+            raise ValueError(
+                f"{type(self).__name__} needs at least one preferred resolution"
+            )
+        for size in self.preferred_resolutions:
+            self.check_size(size)
+        return self
+
+    # --------------------------------- Geometry --------------------------------- #
+
+    @property
+    def stride(self) -> int:
+        """Pixels per latent token along one side."""
+        return self.vae_scale_factor * self.patch_size
+
+    def check_size(self, size: tuple[int, int]) -> None:
+        if len(size) != 2 or any(
+            not isinstance(n, int) or n <= 0 or n % self.stride for n in size
+        ):
+            raise ValueError(
+                f"{type(self).__name__} needs height and width in positive multiples of {self.stride}, got {size!r}"
+            )
+
+    def tokens(self, size: tuple[int, int]) -> int:
+        """Latent tokens of one image of this pixel size."""
+        return (size[0] // self.stride) * (size[1] // self.stride)
+
+    def cost(self, row: Row) -> int:
+        """Tokens of one forward: the plan's sort key. A family whose text is
+        not `prompt_embeds` overrides this."""
+        return self.tokens(row["image_size"]) + row["prompt_embeds"].shape[1]
+
+    def noise(self, size: tuple[int, int], seed: int, frames: int = 1) -> Tensor:
+        """Packed fp32 noise on the host, the same for a seed on every machine."""
+        self.check_size(size)
+        noise = torch.randn(
+            1,
+            frames * self.tokens(size),
+            self.latent_channels * self.patch_size**2,
+            generator=torch.Generator().manual_seed(seed),
+            dtype=torch.float32,
+            device="cpu",
+        )
+        return (
+            noise if self.initial_noise_scale == 1 else noise * self.initial_noise_scale
+        )
+
+    # ---------------------------------- Images ---------------------------------- #
+
+    def resize_image(self, image: Tensor) -> Tensor:
+        """Fit a `[1, C, H, W]` image to a resolution this release accepts."""
+        # Sources may store bf16. Promote before interpolation; the VAE casts
+        # once. Resize locally: the bound VAE may have no device on this rank.
+        image = upload(image, current().world.device).float()
+        if self.resize_mode == "list":
+            return resize_to_closest_resolution(image, self.preferred_resolutions)
+        return resize_to_multiple_of(
+            image,
+            multiple=self.multiple_of,
+            pixels=self.total_pixels,
+            no_upscale=self.no_upscale,
+        )
+
+    def resize_reference_images(
+        self, images: Sequence[Tensor], image_size: tuple[int, int]
+    ) -> list[Tensor] | None:
+        """A release with its own reference sizing returns the resized images.
+        None leaves the choice to the task's `reference_image_resize_mode`."""
+        return None
+
+    async def encode_latents(
+        self, image: Tensor, posterior: PosteriorMode = "mode"
+    ) -> Tensor:
+        """Packed `[1, tokens, D]` latents of a resized image, or `[2, tokens, D]`
+        (mean, std) when the VAE keeps its posterior."""
+        latents = await self.vae.get().encode(image, posterior)
+        return pack(latents, self.patch_size)
+
+    async def decode_latents(self, latents: Tensor, size: tuple[int, int]) -> Tensor:
+        """`[frames, C, H, W]` pixels in `[0, 1]`. Packed latents longer than one
+        image of `size` hold several frames, one after another."""
+        grid = size[0] // self.vae_scale_factor, size[1] // self.vae_scale_factor
+        vae = self.vae.get()
+        frames = latents.unflatten(1, (-1, self.tokens(size))).unbind(1)
+        async with asyncio.TaskGroup() as tasks:
+            jobs = [
+                tasks.create_task(vae.decode(unpack(frame, grid, self.patch_size)))
+                for frame in frames
+            ]
+        images = [job.result() for job in jobs]
+        return images[0] if len(images) == 1 else torch.cat(images)
+
+    # ---------------------------------- Prompts --------------------------------- #
 
     @abstractmethod
-    async def encode_prompt(self, prompt: str) -> Row: ...
+    async def encode_prompt(
+        self,
+        prompt: str,
+        images: Sequence[Tensor] = (),
+        system_prompt: str | None = None,
+    ) -> Row:
+        """The condition fields this family's DiT reads for one prompt."""
 
-    @abstractmethod
-    async def encode_image(self, image: Tensor) -> Row:
-        """Resize and encode pixels, returning clean_latents and image_size."""
-
-    @abstractmethod
-    def cost(self, row: Row) -> int: ...
-
-    @abstractmethod
-    def noise(self, size: tuple[int, int], seed: int) -> Tensor: ...
-
-    @abstractmethod
-    async def decode_image(self, latents: Tensor, size: tuple[int, int]) -> Tensor: ...
+    def enhance_input(self, prompt: str) -> str:
+        """The user message an edit enhancer receives for `prompt`."""
+        return prompt
 
     def encoder_configs(self) -> dict[str, Any]:
         """Include the declarations behind the bound actor names in cache metadata."""
@@ -42,10 +189,34 @@ preset_registry = Registry("fc2.preset", base=BasePreset)
 Preset = SerializeAsAny[Annotated[BasePreset, RegistryUnion(preset_registry, "type")]]
 
 
+@cache
+def _preset_adapter() -> TypeAdapter[BasePreset]:
+    return TypeAdapter(Preset)
+
+
 class BaseProcessor(Config, ABC):
     """An image task with a selectable preset. All entry points see this interface."""
 
     preset: Preset
+    llm: ActorName[LLMClient] | None = None
+    """Captions training rows without a prompt and rewrites prompts on request."""
+
+    posterior_fields: ClassVar[tuple[str, ...]] = ("clean_latents",)
+    """Prepared fields that may hold a `[2, ...]` posterior. A tuple of tensors
+    is drawn element by element."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _release_defaults(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping) or "preset" not in data:
+            return data
+        preset = _preset_adapter().validate_python(data["preset"])
+        defaults = {
+            key: value
+            for key, value in preset.task_defaults.items()
+            if key in cls.model_fields
+        }
+        return {**defaults, **data, "preset": preset}
 
     @abstractmethod
     async def prepare_training_row(self, row: Row) -> Row:
@@ -55,14 +226,119 @@ class BaseProcessor(Config, ABC):
     async def prepare_inference_row(self, row: Row) -> Row:
         """Build conditions from a raw request, without sampling the initial noise."""
 
+    def cost(self, row: Row) -> int:
+        """Tokens of one forward on a prepared row. Tasks add what they append
+        to the sequence."""
+        return self.preset.cost(row)
+
+    def resample(self, row: Row, generator: torch.Generator) -> Row:
+        """Draw every stored posterior once. Call per use of a cached row, with
+        a generator on the row's device keyed by the use."""
+
+        def draw(value: Any) -> Any:
+            if isinstance(value, Tensor):
+                return sample_posterior(value, generator)
+            if isinstance(value, tuple):
+                return tuple(draw(item) for item in value)
+            return value
+
+        return row | {k: draw(row[k]) for k in self.posterior_fields if k in row}
+
     def initialize_latents(self, row: Row, seed: int) -> Row:
         return row | {"noisy_latents": self.preset.noise(row["image_size"], seed)}
 
-    async def decode_output(self, latents: Tensor, row: Row) -> Tensor:
-        return await self.preset.decode_image(latents, row["image_size"])
+    async def decode_output(self, latents: Tensor, row: Row) -> Row:
+        """A temporary row with `clean_image` as `[1, C, H, W]` in `[0, 1]`, and
+        whatever else the task produces beside it."""
+        image = await self.preset.decode_latents(latents, row["image_size"])
+        return Row(clean_image=image)
+
+    def annotate_output(self, decoded: Row, row: Row) -> Tensor:
+        """One preview image of a decoded row, for logs and reports."""
+        return decoded["clean_image"]
+
+    async def chat_completion(
+        self,
+        prompt: str,
+        images: Sequence[Tensor] = (),
+        system_prompt: str = "You are a helpful assistant.",
+    ) -> str:
+        if self.llm is None:
+            raise ValueError(
+                f"{type(self).__name__} needs 'llm' to caption an image or rewrite a prompt"
+            )
+        return await chat(self.llm.get(), prompt, images, system_prompt)
 
 
 task_registry = Registry("fc2.task", base=BaseProcessor)
 Processor = SerializeAsAny[
     Annotated[BaseProcessor, RegistryUnion(task_registry, "task")]
 ]
+
+
+if __name__ == "__main__":
+    from rich import print
+
+    # Run as a script, this file is a second copy of the module the package
+    # imported. Register on the package's classes.
+    from flow_control.fc2.processors import base as package
+
+    @package.preset_registry.register("toy")
+    class _ToyPreset(package.BasePreset):
+        type: Literal["toy"] = "toy"
+        vae_scale_factor: PositiveInt = 16
+        latent_channels: PositiveInt = 3
+        initial_noise_scale: float = 0.5
+        task_defaults: ClassVar[Mapping[str, Any]] = {
+            "save_negative": True,
+            "max_reference_images": 3,
+        }
+
+        async def encode_prompt(
+            self,
+            prompt: str,
+            images: Sequence[Tensor] = (),
+            system_prompt: str | None = None,
+        ) -> Row:
+            return Row(prompt_embeds=torch.zeros(1, len(prompt), 4))
+
+    class _ToyTask(package.BaseProcessor):
+        task: Literal["toy"] = "toy"
+        save_negative: bool = False
+        default_negative_prompt: str = " "
+
+        async def prepare_training_row(self, row: Row) -> Row:
+            return row
+
+        async def prepare_inference_row(self, row: Row) -> Row:
+            return row
+
+    # The release default fills an option the config leaves unset, an explicit
+    # value wins, and a default for a field this task lacks is ignored.
+    task = _ToyTask.model_validate({"preset": "toy"})
+    assert task.save_negative and not hasattr(task, "max_reference_images")
+    explicit = _ToyTask.model_validate({"preset": "toy", "save_negative": False})
+    assert not explicit.save_negative
+    again = _ToyTask.model_validate(explicit.model_dump(mode="json"))
+    assert again == explicit and isinstance(again.preset, _ToyPreset)
+    assert _ToyTask(preset=_ToyPreset(multiple_of=64)).preset.multiple_of == 64
+
+    preset = task.preset
+    assert preset.stride == 32 and preset.tokens((64, 96)) == 6
+    noise = preset.noise((64, 96), seed=3)
+    assert noise.shape == (1, 6, 12) and noise.dtype == torch.float32
+    assert torch.equal(noise, preset.noise((64, 96), seed=3))
+    assert noise.std() < 0.75  # scaled by initial_noise_scale
+    assert preset.noise((64, 96), seed=3, frames=2).shape == (1, 12, 12)
+    row = Row(image_size=(64, 96), prompt_embeds=torch.zeros(1, 5, 4))
+    assert task.cost(row) == 11
+    stored = row | {"clean_latents": torch.ones(2, 6, 12), "other": torch.ones(2, 3)}
+    drawn = task.resample(stored, torch.Generator().manual_seed(0))
+    assert drawn["clean_latents"].shape == (1, 6, 12) and drawn["other"].shape == (2, 3)
+    try:
+        preset.noise((64, 100), seed=0)
+    except ValueError as error:
+        assert "multiples of 32" in str(error)
+    else:
+        raise AssertionError("a size off the token grid must be rejected")
+    print("[green]release defaults, token geometry, noise and resample ok[/green]")

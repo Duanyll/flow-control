@@ -1,6 +1,6 @@
 """Build one full seed, then materialize only this rank's FSDP2 shards."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -40,6 +40,7 @@ def ensure_seed(
 
 def shard(
     model: nn.Module,
+    blocks: Sequence[nn.Module],
     mesh: DeviceMesh,
     device: torch.device,
     group: dist.ProcessGroup,
@@ -47,10 +48,8 @@ def shard(
     signature: str,
 ) -> None:
     """Shard repeated blocks inside out, then restore the strict DTensor template."""
-    blocks = getattr(model, "_no_split_modules", ())
-    for module in list(model.modules()):
-        if type(module).__name__ in blocks:
-            fully_shard(module, mesh=mesh)
+    for block in blocks:
+        fully_shard(block, mesh=mesh)
     for copy in model.get_submodule("variants").children():
         fully_shard(copy, mesh=mesh)
     fully_shard(model, mesh=mesh)

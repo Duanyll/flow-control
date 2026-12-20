@@ -36,7 +36,6 @@ class Learning(Config):
     optimizer: AdamW = AdamW()
     clip_grad_norm: NonNegativeFloat = 1.0
     lr_decay: PositiveFloat = 1.0
-    gradient_checkpointing: bool = True
     grad_forwards_per_backward: PositiveInt | None = None
     """Declare a fixed number of grad forwards to overlap FSDP reduction with
     the last backward. Replicas must also reach the same trainable parameters
@@ -180,6 +179,7 @@ class LearnableMixin(VariantsMixin):
             )
         self._optimizer.step()
         self.update_variants("step")
+        self.weights_changed()
         self._scheduler.step()
         self._optimizer.zero_grad(set_to_none=True)
 
@@ -200,6 +200,7 @@ class LearnableMixin(VariantsMixin):
         set_model_state_dict(
             self.model, state["parameters"], options=StateDictOptions(strict=False)
         )
+        self.weights_changed()
         set_optimizer_state_dict(
             self.model, self._optimizer, state["optimizer"], options=_OPTIMIZER_OPTIONS
         )
@@ -238,6 +239,7 @@ class LearnableMixin(VariantsMixin):
                 )
         for name, parameter in weights.items():
             parameter.copy_(saved[name])
+        self.weights_changed()
         # AdamW can reuse the CPU step counters and same-device moments it loads.
         # The caller retains ownership of its checkpoint across future steps.
         self._load_optimizer(

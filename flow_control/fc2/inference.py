@@ -59,11 +59,12 @@ class ImageGeneration(Config):
                 }
                 for sample in programs:
                     result = await sample(request)
-                    pixels = await self.processor.decode_output(result["latents"], row)
+                    decoded = await self.processor.decode_output(result["latents"], row)
                     path = (
                         directory / quote(sample.variant, safe="") / f"{index:06d}.png"
                     )
-                    await asyncio.to_thread(_save, path, await host(pixels))
+                    pixels = await host(decoded["clean_image"])
+                    await asyncio.to_thread(_save, path, pixels)
 
             indices = range(rt.world.entries.rank, len(rows), rt.world.entries.size)
             await for_each(draw, indices, limit=self.concurrency)

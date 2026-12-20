@@ -131,6 +131,16 @@ class VariantsMixin(Actor):
     _resolved: dict[str, str] = PrivateAttr()
     _active: ContextVar[str] = PrivateAttr()
     _weights: _ModelWeights | None = PrivateAttr(default=None)
+    _weights_version: int = PrivateAttr(default=0)
+
+    @property
+    def weights_version(self) -> int:
+        """Changes whenever a forward could return something else for the same input."""
+        return self._weights_version
+
+    def weights_changed(self) -> None:
+        """Device thread. Call after writing weights: a step, an EMA update, a restore."""
+        self._weights_version += 1
 
     def model_post_init(self, context: object, /) -> None:
         super().model_post_init(context)
@@ -342,3 +352,4 @@ class VariantsMixin(Actor):
     @op.spmd
     def _epoch_ema(self) -> None:
         self.update_variants("epoch")
+        self.weights_changed()

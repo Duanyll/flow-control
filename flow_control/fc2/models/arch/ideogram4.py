@@ -11,8 +11,8 @@ from torch.nn import functional as F
 
 from flow_control.fc2.runtime import Row, actor_registry
 
-from .dit import DenseDiT, _batch
-from .loader import ModelLoader
+from ..dit import DenseDiT, collate
+from ..loader import ModelLoader
 
 
 @actor_registry.register("ideogram4")
@@ -84,7 +84,7 @@ class Ideogram4DiT(DenseDiT):
                 batch, pixels, cast(Any, model).config["llm_features_dim"]
             )
         else:
-            text = _batch(rows, "prompt_embeds", x.dtype)
+            text = collate(rows, "prompt_embeds", x.dtype)
             length = text.shape[1]
             features = F.pad(text, (0, 0, 0, pixels))
             x = F.pad(x, (0, 0, length, 0))

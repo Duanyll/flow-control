@@ -1,11 +1,11 @@
-"""Task-specific preparation of training examples and sampling requests."""
+"""Text to image: a prompt, and for training the image it describes."""
 
 import asyncio
 from typing import Literal
 
 from flow_control.fc2.runtime import Row
 
-from .base import BaseProcessor, task_registry
+from ..base import BaseProcessor, task_registry
 
 
 @task_registry.register("t2i")
@@ -39,13 +39,20 @@ class TextToImageProcessor(BaseProcessor):
         prompt = self._prompt(row)
         if "clean_image" not in row:
             raise ValueError(f"Training row {row['key']!r} needs a clean_image")
+        preset = self.preset
+        image = preset.resize_image(row["clean_image"])
         async with asyncio.TaskGroup() as tasks:
-            image = tasks.create_task(self.preset.encode_image(row["clean_image"]))
+            latents = tasks.create_task(
+                preset.encode_latents(image, preset.target_posterior)
+            )
             text = tasks.create_task(
                 self._conditions(prompt, row.get("negative_prompt"))
             )
-        encoded = image.result() | text.result()
-        return encoded | {"key": row["key"], "cost": self.preset.cost(encoded)}
+        encoded = Row(
+            image_size=tuple(image.shape[-2:]), clean_latents=latents.result()
+        )
+        encoded = encoded | text.result()
+        return encoded | {"key": row["key"], "cost": self.cost(encoded)}
 
     async def prepare_inference_row(self, row: Row) -> Row:
         if "image_size" not in row:

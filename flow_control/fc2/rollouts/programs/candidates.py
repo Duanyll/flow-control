@@ -72,5 +72,4 @@ class CandidateRolloutProgram(BaseRolloutProgram):
 
 
 async def decoded(row: Row, processor: BaseProcessor) -> Row:
-    image = await processor.decode_output(row["clean_latents"], row)
-    return row | {"clean_image": image}
+    return row | await processor.decode_output(row["clean_latents"], row)
