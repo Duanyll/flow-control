@@ -23,6 +23,7 @@ BUILTINS = (
     "arch.longcat.base",
     "arch.longcat.edit",
     "arch.zimage",
+    "arch.krea2",
 )
 """Implementation modules relative to this package, loaded by `register_builtins()`."""
 
