@@ -41,6 +41,7 @@ def _run(
     micro_batch: int,
     resume: bool = False,
     declared: int | None = None,
+    tiers: dict[str, Any] | None = None,
 ) -> tuple[float, dict[str, Any]]:
     checkpoint = path / name
     runtime = Runtime.model_validate(
@@ -79,7 +80,11 @@ def _run(
                 "batch": 3,
                 "micro_batch": micro_batch,
                 "concurrency": 1 if resume else 3,
-                "checkpoint": {"path": str(checkpoint), "resume": resume},
+                "checkpoint": {
+                    "path": str(checkpoint),
+                    "resume": resume,
+                    **(tiers or {}),
+                },
             },
         }
     )
@@ -120,11 +125,20 @@ def test_uneven_microbatches_preserve_the_update(tmp_path: Path) -> None:
 def test_restart_preserves_next_update_across_epoch(tmp_path: Path) -> None:
     """Resume before a short tail, then reshuffle. Prefetch must not move the cursor."""
     _prepare(tmp_path)
-    for suffix in (".pt", ".dcp"):
-        full_loss, full = _run(tmp_path, "full" + suffix, steps=3, micro_batch=2)
-        _run(tmp_path, "continued" + suffix, steps=1, micro_batch=2)
+    # The last case resumes an archival snapshot, which `latest.json` names.
+    archival = {"checkpoint_interval": 1, "max_checkpoints": 1, "seconds": 0}
+    for suffix, tiers in ((".pt", None), (".dcp", None), (".tiers", archival)):
+        full_loss, full = _run(
+            tmp_path, "full" + suffix, steps=3, micro_batch=2, tiers=tiers
+        )
+        _run(tmp_path, "continued" + suffix, steps=1, micro_batch=2, tiers=tiers)
         loss, continued = _run(
-            tmp_path, "continued" + suffix, steps=3, micro_batch=2, resume=True
+            tmp_path,
+            "continued" + suffix,
+            steps=3,
+            micro_batch=2,
+            resume=True,
+            tiers=tiers,
         )
         assert loss == full_loss
         assert full["scheduler"] == continued["scheduler"]
@@ -137,3 +151,10 @@ def test_restart_preserves_next_update_across_epoch(tmp_path: Path) -> None:
         torch.testing.assert_close(
             full["optimizer"]["state"], continued["optimizer"]["state"], rtol=0, atol=0
         )
+    # Rotation spared the final snapshot of the shorter run.
+    assert sorted(p.name for p in (tmp_path / "continued.tiers").iterdir()) == [
+        "latest.json",
+        "step_0000001_final",
+        "step_0000003",
+        "step_0000003_final",
+    ]

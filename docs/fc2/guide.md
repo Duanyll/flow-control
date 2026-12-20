@@ -70,6 +70,26 @@ uv run flow-control fc2 examples/fc2/cached.jsonc \
 
 `steps` is the target total. With a checkpoint path, the first completed step after `checkpoint.seconds` (default 1800) and the final step save the model's mutable weights including EMA, optimizer, scheduler and committed step. A single-rank `.pt` file is atomically replaced. A directory selects DCP. Reuse the same base weights, data and dynamics. The recorded declarations and batch plan cannot detect files changed in place.
 
+`resume: true` continues the snapshot committed last and starts at step 0 when there is none, so a requeued job can keep its first config. A path resumes that `.pt` file or snapshot directory.
+
+### Keep reference snapshots
+
+```jsonc
+{
+  "checkpoint": {
+    "path": "runs/fc2/checkpoints",  // "$auto": checkpoints/ in the directory of entry.run
+    "checkpoint_interval": 500  // step_0000500, step_0001000, ... and the target step
+    // "max_checkpoints": 5,  // archival directories kept; 0 keeps all
+    // "seconds": 1800,       // rolling slots a and b; 0 disables them
+    // "resume": false        // true, or the path of one snapshot
+  }
+}
+```
+
+A checkpoint directory holds one DCP directory per snapshot, in three tiers. **Rolling** snapshots bound the work a killed job loses: slots `a` and `b` alternate on the leader's clock. **Archival** snapshots `step_<7 digits>` are the reference points of a run, saved every `checkpoint_interval` steps (default 0, none) and at the target step. The **final** snapshot `step_<7 digits>_final` marks a run that reached its target. Rotation never removes it and `resume: true` never picks it. Without archival saves the target step also goes to the rolling slot, so a longer run can continue it.
+
+`latest.json` names the rolling or archival snapshot that was committed last. `flow_control.fc2.checkpoints.manifest.snapshots(root)` lists every committed snapshot of a root with its step and tier.
+
 Epoch order comes from the Steps seed. The sample key, epoch and purpose determine each random draw. For bitwise GPU comparisons, set `CUBLAS_WORKSPACE_CONFIG=:4096:8` before launch and `torch.use_deterministic_algorithms(True)` before running either program.
 
 ### Compare LoRA variants
@@ -154,7 +174,7 @@ The [inference example](../../examples/fc2/inference.jsonc) sets `entry_ranks` t
 
 By default, FSDP2 accumulates gradients locally and finalizes reduction once after the last backward. This can cost more memory. Different replicas can use different numbers of forwards. To overlap reduction with the final backward, set `learn.grad_forwards_per_backward` to a fixed count. The actor checks physical differentiable forwards, including padding and excluding block recomputation. A local count check cannot guarantee compatible trainable parameters and collective order across replicas. Leave it unset for variable graphs.
 
-The actor exposes `state_dict()` and `load_state_dict()` on the device thread. DCP stages the snapshot synchronously on the device thread. The entry retains the upload future and joins it before another save or exit. The writer alternates between two slots, updating `latest.json` only after all shards succeed. Resume with `--update 'entry.checkpoint.resume=true' --update 'entry.steps=3'`. A fresh process reconstructs the same frozen base from the seed before loading the mutable state.
+The actor exposes `state_dict()` and `load_state_dict()` on the device thread. DCP stages the snapshot synchronously on the device thread. The entry retains the upload future and joins it before another save or exit. Every rank takes the directory of a save from the entry leader. DCP's coordinator writes the snapshot's `header.json`, then `.metadata`, which commits the directory, and only then moves `latest.json` and removes archival directories beyond `max_checkpoints`. A rolling save writes the slot `latest.json` does not name. Resume with `--update 'entry.checkpoint.resume=true' --update 'entry.steps=3'`. A fresh process reconstructs the same frozen base from the seed before loading the mutable state.
 
 ## Rows and samplers
 

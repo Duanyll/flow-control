@@ -1,4 +1,4 @@
-"""A DCP directory with two alternating slots, on any number of ranks."""
+"""DCP snapshot directories of a checkpoint root, on any number of ranks."""
 
 from concurrent.futures import Future
 from pathlib import Path
@@ -17,29 +17,47 @@ logger = get_logger(__name__)
 
 
 class _Writer(dcp.FileSystemWriter):
-    """Write into the inactive slot, then publish from DCP's coordinator."""
+    """Write one reserved directory, then commit it from DCP's coordinator."""
 
-    def __init__(self, root: Path, header: dict[str, Any]) -> None:
-        self.root = root
+    def __init__(
+        self,
+        directory: Path,
+        tier: manifest.Tier,
+        header: dict[str, Any],
+        keep: int,
+    ) -> None:
+        self.directory = directory
+        self.tier: manifest.Tier = tier
         self.header = header
-        super().__init__(root / header["slot"], overwrite=False)
+        self.keep = keep
+        super().__init__(directory, overwrite=False)
 
     def finish(self, metadata: dcp.Metadata, results: list[list[WriteResult]]) -> None:
-        # DCP runs finish after all shards succeeded and propagates publication
-        # errors to the entire checkpoint group.
+        # DCP runs finish after all shards succeeded and propagates an error
+        # from here to the entire checkpoint group. Its `.metadata` commits
+        # the directory, so the header is there first.
+        manifest.write_header(self.directory, self.header)
         super().finish(metadata, results)
-        manifest.publish(self.root, self.header)
-        logger.info("Saved step %d to %s", self.header["step"], self.root)
+        manifest.publish(self.directory, self.tier, self.header, self.keep)
+        logger.info("Saved step %d to %s", self.header["step"], self.directory)
 
 
 @op.spmd
-def start_save(model: LearnableMixin, root: Path, progress: dict[str, Any]) -> Future:
-    """Stage a snapshot of `model` with `progress` as its header. The returned
-    future completes when the upload has been published."""
+def start_save(
+    model: LearnableMixin,
+    root: Path,
+    tier: manifest.Tier,
+    progress: dict[str, Any],
+    keep: int,
+) -> Future:
+    """Stage a snapshot of `model` for `tier` of `root`, with `progress` as its
+    header. The returned future completes when the upload has been committed
+    and, for an archival snapshot, all but the `keep` newest were removed."""
     model.check_training_use()
-    slot = manifest.read(root, reserve=True)["slot"]
+    step = progress["step"]
+    name = manifest.agree(root, lambda: manifest.reserve(root, tier, step))
     writer = _Writer(
-        root, {**progress, "slot": slot, "variants": model.variant_config()}
+        root / name, tier, {**progress, "variants": model.variant_config()}, keep
     )
     # FileSystemWriter stages a synchronous CPU snapshot on this device
     # thread. Only the independent upload and its Gloo collectives overlap training.
@@ -55,23 +73,38 @@ def start_save(model: LearnableMixin, root: Path, progress: dict[str, Any]) -> F
 
 
 @op.spmd
-def load(model: LearnableMixin, root: Path, plan: dict[str, Any]) -> dict[str, Any]:
-    """Restore the committed snapshot into `model` and return its header."""
+def load(
+    model: LearnableMixin, source: Path, plan: dict[str, Any], *, latest: bool
+) -> dict[str, Any] | None:
+    """Restore the snapshot directory `source` into `model` and return its
+    header. With `latest`, `source` is a root and its last committed rolling or
+    archival snapshot is restored; None when it has none."""
     model.check_training_use()
-    header = manifest.read(root)
-    if not header:
-        raise FileNotFoundError(f"No completed checkpoint in {root}")
-    manifest.check_plan(root, header, {**plan, "variants": model.variant_config()})
+
+    def choose() -> tuple[str, dict[str, Any]] | None:
+        directory = manifest.latest(source) if latest else source
+        if directory is None:
+            return None
+        return str(directory), manifest.header(directory)
+
+    chosen = manifest.agree(source, choose)
+    if chosen is None:
+        return None
+    directory, header = chosen
+    manifest.check_plan(
+        Path(directory), header, {**plan, "variants": model.variant_config()}
+    )
+    logger.info("Restoring step %d from %s", header["step"], directory)
     group = current().world.checkpoint_group
     state = model.state_dict()
     try:
         dcp.load(
             state,
-            checkpoint_id=root / header["slot"],
+            checkpoint_id=directory,
             process_group=group,
             no_dist=group is None,
         )
     except dcp.CheckpointException as error:
-        raise RuntimeError(f"Cannot restore {root}") from error
+        raise RuntimeError(f"Cannot restore {directory}") from error
     model.load_state_dict(state)
     return header
