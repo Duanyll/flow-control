@@ -7,6 +7,8 @@ BUILTINS = (
     "sources.inline",
     "sources.plain_directory",
     "sources.cache",
+    "sources.raw_directory",
+    "sources.compose",
     "plans.plain",
     "plans.balanced",
     "plans.packed",

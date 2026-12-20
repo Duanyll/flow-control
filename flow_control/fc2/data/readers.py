@@ -2,7 +2,7 @@
 
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Callable, Coroutine, Sequence
+from collections.abc import AsyncGenerator, Callable, Coroutine, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -83,6 +83,14 @@ source_registry = Registry("fc2.source", base=BaseSource)
 Source = SerializeAsAny[Annotated[BaseSource, RegistryUnion(source_registry, "type")]]
 
 
+def keyed(fields: Mapping[str, Any], position: int) -> Row:
+    """A record of a table or list as a row: keyed by its `key` field, else by
+    `__key__`, else by its position. `__key__` never stays in the row."""
+    record = dict(fields)
+    fallback = record.pop("__key__", str(position))
+    return Row({"key": fallback, **record})
+
+
 if __name__ == "__main__":
     from rich import print
 
@@ -109,4 +117,7 @@ if __name__ == "__main__":
             assert row["value"] == 8 and row["image_size"] == (8, 8)
 
     asyncio.run(check())
-    print("[green]limit, attachment decoding and index survive map[/green]")
+    records = [{"key": "a", "__key__": "b"}, {"__key__": "b", "x": 1}, {"x": 2}]
+    rows = [package.keyed(record, i) for i, record in enumerate(records)]
+    assert rows == [Row(key="a"), Row(key="b", x=1), Row(key="2", x=2)], rows
+    print("[green]limit, decoding and index survive map; records are keyed[/green]")

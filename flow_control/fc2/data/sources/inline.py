@@ -8,19 +8,19 @@ from pydantic import Field, JsonValue
 
 from flow_control.fc2.runtime import Row
 
-from ..readers import BaseSource, Reader, source_registry
+from ..readers import BaseSource, Reader, keyed, source_registry
 
 
 @source_registry.register("inline")
 class InlineSource(BaseSource):
-    """JSON rows, keyed by position unless the caller supplies a stable key."""
+    """JSON records, keyed by their `key`, else `__key__`, else position."""
 
     type: Literal["inline"] = "inline"
-    rows: tuple[dict[str, JsonValue], ...] = Field(min_length=1)
+    data: tuple[dict[str, JsonValue], ...] = Field(min_length=1)
 
     @asynccontextmanager
     async def read(self) -> AsyncGenerator[Reader]:
         async def get(index: int) -> Row:
-            return Row({"key": str(index), **self.rows[index]})
+            return keyed(self.data[index], index)
 
-        yield Reader(len(self.rows), get)
+        yield Reader(len(self.data), get)

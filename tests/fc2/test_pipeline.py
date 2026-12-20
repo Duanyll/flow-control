@@ -54,7 +54,7 @@ def test_online_matches_materialized_updates(tmp_path: Path) -> None:
                 validation["processor"] = entry["processor"]
                 validation["data"] = {
                     "type": "inline",
-                    "rows": [
+                    "data": [
                         {
                             "key": f"{key}.png",
                             "prompt": Path(f"examples/fc2/images/{key}.txt")

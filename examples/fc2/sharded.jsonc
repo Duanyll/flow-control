@@ -43,7 +43,7 @@
       "placement": "draw",
       "data": {
         "type": "inline",
-        "rows": [
+        "data": [
           {"prompt": "A golden retriever in a wildflower meadow at sunset, editorial photograph.", "image_size": [512, 512]}
         ]
       },

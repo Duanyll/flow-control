@@ -18,7 +18,7 @@
     "type": "inference",
     "data": {
       "type": "inline",
-      "rows": [
+      "data": [
         {"prompt": "A golden retriever in a wildflower meadow at sunset", "image_size": [512,512]},
         {"prompt": "A porcelain mug on a wooden windowsill in morning light", "image_size": [512,512]}
       ]

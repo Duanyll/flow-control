@@ -30,7 +30,7 @@
     "micro_batch": 2,
     "data": {
       "type": "inline",
-      "rows": [
+      "data": [
         {"prompt": "A red apple on a table", "image_size": [256, 256]},
         {"prompt": "A blue boat on a lake", "image_size": [256, 256]}
       ]

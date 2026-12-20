@@ -106,7 +106,7 @@ For example, replace `validation.data` and `validation.processor` with the follo
 {
   "data": {
     "type": "inline",
-    "rows": [{"key": "sunset", "prompt": "A meadow at sunset", "image_size": [512, 512]}]
+    "data": [{"key": "sunset", "prompt": "A meadow at sunset", "image_size": [512, 512]}]
   },
   "processor": {"task": "t2i", "preset": "flux1"}
 }
