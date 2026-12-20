@@ -13,6 +13,7 @@ BUILTINS = (
     "arch.qwen.base",
     "arch.qwen.edit",
     "arch.qwen.layered",
+    "arch.cosmos3.base",
 )
 """Implementation modules relative to this package, loaded by `register_builtins()`."""
 
