@@ -1,7 +1,7 @@
 """Run identity and the events a run records. Sinks register from the modules
 in `BUILTINS`."""
 
-BUILTINS = ("run",)
+BUILTINS = ("run", "profile")
 """Implementation modules relative to this package, loaded by `register_builtins()`."""
 
 __all__ = ["BUILTINS"]
