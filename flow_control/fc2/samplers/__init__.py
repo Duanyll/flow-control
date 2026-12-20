@@ -25,6 +25,7 @@ BUILTINS = (
     "predictions.model",
     "predictions.cfg",
     "predictions.momentum",
+    "predictions.tiled",
     "transitions.euler",
     "transitions.ddim",
     "transitions.cps",

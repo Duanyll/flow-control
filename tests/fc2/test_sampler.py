@@ -11,6 +11,7 @@ from flow_control.fc2.samplers import Sampler, begin
 from flow_control.fc2.samplers.predictions.cfg import CfgPrediction
 from flow_control.fc2.samplers.predictions.model import ModelPrediction
 from flow_control.fc2.samplers.predictions.momentum import MomentumPrediction
+from flow_control.fc2.samplers.predictions.tiled import TiledPrediction
 from flow_control.fc2.samplers.trajectories.grid import GridSampler
 
 
@@ -47,6 +48,23 @@ def test_current_condition_and_branch_history() -> None:
         )
         assert "negative" not in guided.extra_inputs
         assert await guided.start(velocity)(other.without("negative")) == 4
+
+        # Tiles take the replacement row's conditions too. Momentum runs once
+        # per tile, so each tile extrapolates from its own previous velocity.
+        def tiles(*values: float) -> list[dict[str, Tensor]]:
+            return [{"prompt_embeds": torch.full((1, 1, 1), v)} for v in values]
+
+        tiled = Row(
+            noisy_latents=torch.zeros(1, 2, 1),
+            image_size=(1, 2),
+            tiling={"tile_size": 1, "overlap": 0, "stride": 1},
+            tiles=tiles(1, 2),
+        )
+        momentum = MomentumPrediction(alpha=1, beta=0.5)
+        predict = TiledPrediction(prediction=momentum).start(velocity)
+        assert (await predict(tiled)).flatten().tolist() == [1, 2]
+        moved = await predict(tiled | {"tiles": tiles(3, 4)})
+        assert moved.flatten().tolist() == [5, 6]
 
         codec = TypeAdapter(Sampler)
         grid = codec.validate_python(

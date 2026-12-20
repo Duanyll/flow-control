@@ -62,8 +62,8 @@ if __name__ == "__main__":
     step = {"sigma": 0.8, "sigma_next": 0.6, "step_index": 1, "step_count": 4}
     row = Row(noisy_latents=torch.randn(1, 3, 4, generator=rng), **step)
     transition = SdeEulerTransition(eta=0.7)
-    assert transition.extra_inputs == {"sampling_seed"}
-    assert not EulerTransition().extra_inputs
+    assert transition.extra_inputs == {"sampling_seed", "tiling"}
+    assert "sampling_seed" not in EulerTransition().extra_inputs
 
     replay = Replay()
     seeded = begin(row | {"sampling_seed": 5, "replay": replay})

@@ -100,7 +100,7 @@ if __name__ == "__main__":
     sampler = codec.validate_python(settings)
     assert isinstance(sampler, SdeWindowGridSampler)
     assert codec.validate_json(codec.dump_json(sampler)) == sampler
-    assert sampler.extra_inputs == {"sampling_seed", "model_image_size"}
+    assert sampler.extra_inputs == {"sampling_seed", "model_image_size", "tiling"}
     row = Row(noisy_latents=torch.randn(1, 4, 2), image_size=(16, 32))
 
     # Each row's window starts where a draw from its generator says; the steps

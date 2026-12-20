@@ -188,7 +188,7 @@ if __name__ == "__main__":
     assert codec.validate_json(codec.dump_json(sampler)) == sampler
     assert sampler.sigmas(begin(row)) == [0.999, 0.9, 0.5, 0.25, 0.0]
     assert [sampler.tau(t) for t in (0.9, 0.5, 0.25)] == [0.4, 0.4, 0.0]
-    assert sampler.extra_inputs == {"sampling_seed", "model_image_size"}
+    assert sampler.extra_inputs == {"sampling_seed", "model_image_size", "tiling"}
 
     # Without noise it is a second-order ODE solver, and draws nothing.
     errors: list[float] = []

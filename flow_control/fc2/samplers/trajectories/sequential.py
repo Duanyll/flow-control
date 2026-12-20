@@ -128,7 +128,7 @@ if __name__ == "__main__":
     assert isinstance(sdedit, SequentialSampler)
     assert codec.validate_json(codec.dump_json(sdedit)) == sdedit
     assert sdedit.model_dump(mode="json")["steps"][0]["from"] == "reference[1]"
-    assert sdedit.extra_inputs == {"sampling_seed", "reference_latents", "model_image_size"}  # fmt: skip
+    assert sdedit.extra_inputs == {"sampling_seed", "reference_latents", "model_image_size", "tiling"}  # fmt: skip
     state = asyncio.run(sdedit.start(velocity)(begin(row)))
     torch.testing.assert_close(
         torch.tensor(state["sigmas"]), torch.tensor([0.6, 0.4, 0.2, 0.0])

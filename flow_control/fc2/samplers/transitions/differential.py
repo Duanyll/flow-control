@@ -96,6 +96,7 @@ if __name__ == "__main__":
         "inpaint_mask_latents",
         "reference_latents",
         "model_image_size",
+        "tiling",
     }
     # Configs cross ranks as JSON dumps, under the alias FC1 configs use.
     dumped = sampler.model_dump(mode="json")
