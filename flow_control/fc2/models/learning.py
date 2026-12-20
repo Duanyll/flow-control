@@ -1,9 +1,10 @@
 """Local trainable state. Optimizer ownership follows placement and parameter identity."""
 
-from typing import Any, Literal
+import pickle
+from typing import Any
 
 import torch
-from pydantic import NonNegativeFloat, PositiveFloat, PositiveInt, PrivateAttr
+from pydantic import NonNegativeFloat, PositiveInt, PrivateAttr
 from torch import Tensor, nn
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
@@ -12,30 +13,26 @@ from torch.distributed.checkpoint.state_dict import (
     set_optimizer_state_dict,
 )
 from torch.distributed.fsdp import FSDPModule
-from torch.optim.lr_scheduler import ExponentialLR
+from torch.distributed.tensor import DTensor
+from torch.optim.lr_scheduler import LRScheduler
 from torch.utils.hooks import RemovableHandle
 
 from flow_control.fc2.runtime import Config, current, op
 from flow_control.utils.tensor import deep_apply_tensor_fn
 from flow_control.utils.types import TorchDType
 
+from .optim.optimizers import AdamW, Optimizer
+from .optim.schedules import ConstantSchedule, Schedule
 from .variants import VariantsMixin
-
-
-class AdamW(Config):
-    type: Literal["adamw"] = "adamw"
-    lr: PositiveFloat = 1e-4
-    weight_decay: NonNegativeFloat = 0.01
-
-    def build(self, parameters: list[nn.Parameter]) -> torch.optim.AdamW:
-        return torch.optim.AdamW(parameters, lr=self.lr, weight_decay=self.weight_decay)
 
 
 class Learning(Config):
     trainable_dtype: TorchDType | None = None
-    optimizer: AdamW = AdamW()
+    optimizer: Optimizer = AdamW()
+    schedule: Schedule = ConstantSchedule()
+    """Advanced after every optimizer step."""
     clip_grad_norm: NonNegativeFloat = 1.0
-    lr_decay: PositiveFloat = 1.0
+    """Clip the total gradient norm to this. 0 leaves the gradients alone."""
     grad_forwards_per_backward: PositiveInt | None = None
     """Declare a fixed number of grad forwards to overlap FSDP reduction with
     the last backward. Replicas must also reach the same trainable parameters
@@ -54,7 +51,7 @@ _OPTIMIZER_OPTIONS = StateDictOptions(ignore_frozen_params=True, strict=False)
 class LearnableMixin(VariantsMixin):
     learn: Learning | None = None
     _optimizer: torch.optim.Optimizer | None = PrivateAttr(default=None)
-    _scheduler: ExponentialLR | None = PrivateAttr(default=None)
+    _scheduler: LRScheduler | None = PrivateAttr(default=None)
     _trainable: dict[str, nn.Parameter] = PrivateAttr(default_factory=dict)
     _parked: dict[str, Any] | None = PrivateAttr(default=None)
     _tail: Tensor | None = PrivateAttr(default=None)
@@ -87,7 +84,7 @@ class LearnableMixin(VariantsMixin):
                 f"Actor {self.name!r} has 'learn' but no trainable parameters. Declare a trainable LoRA in variants or train the base."
             )
         self._optimizer = self.learn.optimizer.build(list(self._trainable.values()))
-        self._scheduler = ExponentialLR(self._optimizer, gamma=self.learn.lr_decay)
+        self._scheduler = self.learn.schedule.build(self._optimizer)
         if self._parked is not None:
             self._load_optimizer(self._parked)
             self._parked = None
@@ -130,8 +127,10 @@ class LearnableMixin(VariantsMixin):
         }
 
     def _load_optimizer(self, state: dict[str, Any]) -> None:
+        assert self.learn is not None
         assert self._optimizer is not None and self._scheduler is not None
         self._optimizer.load_state_dict(state["optimizer"])
+        self.learn.optimizer.loaded(self._optimizer)
         self._scheduler.load_state_dict(state["scheduler"])
 
     @op.spmd
@@ -159,7 +158,10 @@ class LearnableMixin(VariantsMixin):
         loss.backward()
 
     @op.spmd
-    def step(self) -> None:
+    def step(self) -> dict[str, Tensor]:
+        """Clip, step, move the per-step EMAs, advance the schedule and zero the
+        gradients. Returns 0-dim `grad_norm`, the total norm before clipping, the
+        same on every rank of the mesh, and `lr`, the rate this step applied."""
         if self.learn is None or self._optimizer is None or self._scheduler is None:
             raise RuntimeError(
                 "Training needs 'learn' and a resident training optimizer"
@@ -173,15 +175,21 @@ class LearnableMixin(VariantsMixin):
             self.model.set_requires_gradient_sync(True)
             self.model.finalize_backward()
             self.model.set_requires_gradient_sync(False)
+        lr = float(self._scheduler.get_last_lr()[0])
+        trainable = list(self._trainable.values())
+        norm = nn.utils.get_total_norm(
+            [p.grad for p in trainable if p.grad is not None]
+        )
+        if isinstance(norm, DTensor):
+            norm = norm.full_tensor()  # reduce the norms of the shards
         if self.learn.clip_grad_norm:
-            nn.utils.clip_grad_norm_(
-                self._trainable.values(), self.learn.clip_grad_norm
-            )
+            nn.utils.clip_grads_with_norm_(trainable, self.learn.clip_grad_norm, norm)
         self._optimizer.step()
         self.update_variants("step")
         self.weights_changed()
         self._scheduler.step()
         self._optimizer.zero_grad(set_to_none=True)
+        return {"grad_norm": norm, "lr": torch.tensor(lr, dtype=torch.float64)}
 
     def state_dict(self) -> dict[str, Any]:
         """Device-thread DCP state. Preserve DTensor layouts and optimizer FQNs."""
@@ -191,11 +199,15 @@ class LearnableMixin(VariantsMixin):
             "optimizer": get_optimizer_state_dict(
                 self.model, self._optimizer, options=_OPTIMIZER_OPTIONS
             ),
-            "scheduler": self._scheduler.state_dict(),
+            # DCP turns every mapping key into a string, and MultiStepLR counts
+            # its milestones by int. The state is small and the same on every
+            # rank: keep it as one value.
+            "scheduler": pickle.dumps(self._scheduler.state_dict()),
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         """Restore mutable weights, including frozen EMA copies, and optimizer state."""
+        assert self.learn is not None
         assert self._optimizer is not None and self._scheduler is not None
         set_model_state_dict(
             self.model, state["parameters"], options=StateDictOptions(strict=False)
@@ -204,7 +216,8 @@ class LearnableMixin(VariantsMixin):
         set_optimizer_state_dict(
             self.model, self._optimizer, state["optimizer"], options=_OPTIMIZER_OPTIONS
         )
-        self._scheduler.load_state_dict(state["scheduler"])
+        self.learn.optimizer.loaded(self._optimizer)
+        self._scheduler.load_state_dict(pickle.loads(state["scheduler"]))
 
     @op
     def training_state(self) -> dict[str, Any]:
@@ -227,7 +240,7 @@ class LearnableMixin(VariantsMixin):
             )
         saved = state["parameters"]
         weights = self.checkpoint_weights()
-        # AdamW assigns moments positionally. Check the order as well as the names.
+        # The optimizer assigns its state positionally. Check the order as well as the names.
         if state.get("variants") != self.variant_config() or list(saved) != list(
             weights
         ):
@@ -240,8 +253,8 @@ class LearnableMixin(VariantsMixin):
         for name, parameter in weights.items():
             parameter.copy_(saved[name])
         self.weights_changed()
-        # AdamW can reuse the CPU step counters and same-device moments it loads.
-        # The caller retains ownership of its checkpoint across future steps.
+        # An optimizer can keep the tensors it loads, such as AdamW's CPU step
+        # counters. The caller retains ownership of its checkpoint across steps.
         self._load_optimizer(
             _snapshot({k: state[k] for k in ("optimizer", "scheduler")})
         )

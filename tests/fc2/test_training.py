@@ -65,7 +65,7 @@ def _run(
                         },
                     },
                     "learn": {
-                        "lr_decay": 0.85,
+                        "schedule": {"type": "exponential", "gamma": 0.85},
                         "clip_grad_norm": 0,
                         "grad_forwards_per_backward": declared,
                     },

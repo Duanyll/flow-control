@@ -20,6 +20,7 @@ from flow_control.fc2.models import (
 from flow_control.fc2.models.arch.flux1.base import Flux1DiT
 from flow_control.fc2.models.arch.ideogram4 import Ideogram4DiT
 from flow_control.fc2.models.blocks.checkpoint import CheckpointingPolicy
+from flow_control.fc2.models.optim.schedules import ExponentialSchedule
 from flow_control.fc2.runtime import ActorName, Binding, Entry, Row, Runtime, switch
 from flow_control.fc2.samplers.predictions.cfg import CfgPrediction
 from flow_control.fc2.samplers.predictions.model import ModelPrediction
@@ -197,7 +198,10 @@ def test_flux_velocity_and_update_after_sleep(tmp_path: Path) -> None:
                 "ema": EmaVariant(decay=0.5),
                 "ref": AliasVariant(of="base"),
             },
-            learn=Learning(lr_decay=0.8, trainable_dtype=torch.float32),
+            learn=Learning(
+                schedule=ExponentialSchedule(gamma=0.8),
+                trainable_dtype=torch.float32,
+            ),
             gradient_checkpointing=checkpointing,
             micro_batch_size=3,
         )

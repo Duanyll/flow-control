@@ -84,8 +84,9 @@ async def optimize(
 ) -> dict[str, float]:
     """Run every round of one update, then step the optimizer.
 
-    Returns the global `loss` and the mean of every metric over the rows that
-    were trained on, the same values on every entry.
+    Returns the global `loss`, the mean of every metric over the rows that
+    were trained on and the step's `grad_norm` and `lr`, the same values on
+    every entry.
     """
     entries = current().world.entries
     zero = torch.zeros((), device=model.device, dtype=torch.float32)
@@ -128,5 +129,6 @@ async def optimize(
         raise FloatingPointError(
             f"Non-finite train/loss {result['loss']} before optimizer step"
         )
-    await model.step()
+    for name, value in (await model.step()).items():
+        result[name] = float(await host(value))
     return result

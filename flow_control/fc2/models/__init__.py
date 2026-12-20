@@ -1,7 +1,7 @@
 """FC2 model contracts. Families register from the modules listed in `BUILTINS`."""
 
 from .dit import DenseDiT, DiT, Trajectory
-from .learning import AdamW, LearnableMixin, Learning
+from .learning import LearnableMixin, Learning
 from .loader import ModelLoader
 from .sampling import Sampling
 from .slots import LoRAVariant
@@ -15,7 +15,6 @@ BUILTINS = (
 
 __all__ = [
     "BUILTINS",
-    "AdamW",
     "AliasVariant",
     "DenseDiT",
     "DiT",
