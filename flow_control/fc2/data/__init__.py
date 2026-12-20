@@ -8,6 +8,9 @@ BUILTINS = (
     "sources.plain_directory",
     "sources.cache",
     "plans.plain",
+    "plans.balanced",
+    "plans.packed",
+    "plans.sorted",
     "plans.auto",
 )
 """Implementation modules relative to this package, loaded by `register_builtins()`.
