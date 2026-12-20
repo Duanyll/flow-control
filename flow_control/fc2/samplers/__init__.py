@@ -34,6 +34,9 @@ BUILTINS = (
     "trajectories.grid",
     "trajectories.window",
     "trajectories.sequential",
+    "trajectories.dpm",
+    "trajectories.sa",
+    "trajectories.unipc",
 )
 """Implementation modules relative to this package, loaded by `register_builtins()`.
 Predictions come before the transitions that default to them, transitions
