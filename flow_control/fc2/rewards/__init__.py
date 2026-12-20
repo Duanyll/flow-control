@@ -31,6 +31,8 @@ BUILTINS = (
     "scorers.geneval.actor",
     "scorers.hpsv2",
     "scorers.image_reward",
+    "scorers.iqa",
+    "scorers.ocr",
 )
 """Implementation modules relative to this package, loaded by `register_builtins()`."""
 
