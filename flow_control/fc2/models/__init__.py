@@ -25,6 +25,7 @@ BUILTINS = (
     "arch.zimage",
     "arch.krea2",
     "arch.sd3",
+    "arch.hidream.base",
 )
 """Implementation modules relative to this package, loaded by `register_builtins()`."""
 
