@@ -11,6 +11,8 @@ from .base import (
 
 BUILTINS = (
     "encoders.clip_t5",
+    "encoders.qwen3",
+    "encoders.qwen25vl",
     "vaes.flux1",
     "vaes.flux2",
     "vaes.qwen",

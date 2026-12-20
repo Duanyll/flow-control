@@ -15,8 +15,11 @@ from torch import Tensor, nn
 from flow_control.fc2 import register_builtins
 from flow_control.fc2.data.sources.cache import CacheSource
 from flow_control.fc2.data.sources.plain_directory import PlainDirectorySource
-from flow_control.fc2.processors.encoders.base import TextEncoder
-from flow_control.fc2.processors.encoders.clip_t5 import CLIPTextEncoder, T5TextEncoder
+from flow_control.fc2.processors.encoders.clip_t5 import (
+    CLIPTextEncoder,
+    PaddedTextEncoder,
+    T5TextEncoder,
+)
 from flow_control.fc2.processors.vaes.flux1 import Flux1VAE
 from flow_control.fc2.runtime import Row, Runtime
 
@@ -47,16 +50,16 @@ class _VAE(nn.Module):
 def tiny_encoders(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the real actor, op, resize, normalization and packing paths."""
 
-    def tokenize(self: TextEncoder, prompt: str) -> Tensor:
-        return torch.tensor([list(prompt.encode()[:3].ljust(3, b"\0"))])
+    def tokenize(self: PaddedTextEncoder, prompt: str) -> Row:
+        return Row(input_ids=torch.tensor([list(prompt.encode()[:3].ljust(3, b"\0"))]))
 
-    def load_text(self: TextEncoder) -> None:
+    def load_text(self: PaddedTextEncoder) -> None:
         self.install(_Text())
 
     def load_vae(self: Flux1VAE) -> None:
         self.install(_VAE())
 
-    monkeypatch.setattr(TextEncoder, "tokenize", tokenize)
+    monkeypatch.setattr(PaddedTextEncoder, "tokenize", tokenize)
     monkeypatch.setattr(T5TextEncoder, "load", load_text)
     monkeypatch.setattr(CLIPTextEncoder, "load", load_text)
     monkeypatch.setattr(Flux1VAE, "load", load_vae)

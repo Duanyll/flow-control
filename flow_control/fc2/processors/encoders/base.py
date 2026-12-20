@@ -2,14 +2,14 @@
 
 import asyncio
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING
 
 import torch
-from pydantic import PositiveInt, PrivateAttr
+from pydantic import PrivateAttr
 from torch import Tensor
 
 from flow_control.fc2.models.frozen import FrozenModel
-from flow_control.fc2.runtime import Actor, Row, op, rpc, upload
+from flow_control.fc2.runtime import Actor, Row, op, rpc
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
@@ -43,39 +43,39 @@ class TextEncoder(FrozenModel, Encoder):
     """A tokenizer and a text network. Prompts of equal token length share a forward."""
 
     tokenizer_subfolder: str
-    max_length: PositiveInt | None = None
-    output: ClassVar[str]
-    """The field this encoder returns."""
 
     _tokenizer: "PreTrainedTokenizerBase | None" = PrivateAttr(default=None)
+
+    @property
+    def tokenizer(self) -> "PreTrainedTokenizerBase":
+        if self._tokenizer is None:
+            raise RuntimeError(f"{self.name} tokenizer is not loaded")
+        return self._tokenizer
 
     def close(self) -> None:
         self._tokenizer = None
         super().close()
 
-    def tokenize(self, prompt: str) -> Tensor:
-        if self._tokenizer is None:
-            raise RuntimeError(f"{self.name} tokenizer is not loaded")
-        return self._tokenizer(
-            [prompt],
-            padding="max_length",
-            max_length=self.max_length,
-            truncation=True,
-            return_tensors="pt",
-        ).input_ids
+    @abstractmethod
+    def tokenize(self, prompt: str) -> Row:
+        """Worker thread. The network inputs of one prompt as `[1, L]` host
+        tensors, `input_ids` among them."""
+
+    @abstractmethod
+    def embeddings(self, inputs: Row) -> list[Row]:
+        """Device thread. The inputs of B prompts, concatenated to `[B, L]`, to
+        the fields each prompt returns, `[1, ...]` tensors."""
 
     async def conditions(
         self, prompt: str, images: tuple[Tensor, ...], system_prompt: str | None
     ) -> Row:
-        ids = await asyncio.to_thread(self.tokenize, prompt)
-        embeddings = await self._encode(ids.shape[1], upload(ids, self.device))
-        return Row({self.output: embeddings})
-
-    @abstractmethod
-    def embeddings(self, input_ids: Tensor) -> Tensor: ...
+        inputs = await asyncio.to_thread(self.tokenize, prompt)
+        return await self._encode(inputs["input_ids"].shape[1], inputs.to(self.device))
 
     @op.batch(limit="micro_batch_size")
     @torch.no_grad()
-    def _encode(self, length: int, ids: list[Tensor]) -> list[Tensor]:
+    def _encode(self, length: int, inputs: list[Row]) -> list[Row]:
         # No inference_mode here. SFT backward can save these inputs for gradients.
-        return list(self.embeddings(torch.cat(ids)).split(1))
+        return self.embeddings(
+            Row({key: torch.cat([x[key] for x in inputs]) for key in inputs[0]})
+        )
