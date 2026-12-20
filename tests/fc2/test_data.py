@@ -136,6 +136,8 @@ def test_materialize_mixed_shapes(tmp_path: Path) -> None:
     assert b["clean_latents"][0, 1, 1] == (2 * red * (31 / 32) - 1).bfloat16()
     assert not torch.equal(a["prompt_embeds"], b["prompt_embeds"])
     assert isinstance(a["negative"], Row)
+    # The effective prompt is stored beside its embeddings, not in the negative.
+    assert (a["prompt"], b["prompt"]) == ("a", "图 b") and "prompt" not in a["negative"]
     assert torch.equal(a["negative"]["prompt_embeds"], b["negative"]["prompt_embeds"])
 
 

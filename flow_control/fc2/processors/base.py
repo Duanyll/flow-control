@@ -24,10 +24,25 @@ from flow_control.utils.resize import (
     ResolutionList,
     resize_to_closest_resolution,
     resize_to_multiple_of,
+    resize_to_resolution,
 )
 
 from .prompts.enhance import chat
+from .prompts.templates import PromptStr
 from .vaes.base import VAE, PosteriorMode
+
+
+def require(row: Row, *fields: str) -> None:
+    """Raise, naming the row, when one of `fields` is missing or None."""
+    missing = [name for name in fields if row.get(name) is None]
+    if missing:
+        raise ValueError(f"Row {row.get('key')!r} needs {', '.join(missing)}")
+
+
+def _local(image: Tensor) -> Tensor:
+    # Sources may store bf16. Promote before interpolation; the VAE casts
+    # once. Resize locally: the bound VAE may have no device on this rank.
+    return upload(image, current().world.device).float()
 
 
 class BasePreset(Config, ABC):
@@ -125,9 +140,7 @@ class BasePreset(Config, ABC):
 
     def resize_image(self, image: Tensor) -> Tensor:
         """Fit a `[1, C, H, W]` image to a resolution this release accepts."""
-        # Sources may store bf16. Promote before interpolation; the VAE casts
-        # once. Resize locally: the bound VAE may have no device on this rank.
-        image = upload(image, current().world.device).float()
+        image = _local(image)
         if self.resize_mode == "list":
             return resize_to_closest_resolution(image, self.preferred_resolutions)
         return resize_to_multiple_of(
@@ -136,6 +149,12 @@ class BasePreset(Config, ABC):
             pixels=self.total_pixels,
             no_upscale=self.no_upscale,
         )
+
+    def resize_to(self, image: Tensor, size: tuple[int, int]) -> Tensor:
+        """Center-crop a `[1, C, H, W]` image to the aspect ratio of `size`,
+        then resize it to `size`: a condition image or mask that must match
+        the generated one."""
+        return resize_to_resolution(_local(image), size)
 
     def resize_reference_images(
         self, images: Sequence[Tensor], image_size: tuple[int, int]
@@ -205,6 +224,13 @@ class BaseProcessor(Config, ABC):
     preset: Preset
     llm: ActorName[LLMClient] | None = None
     """Captions training rows without a prompt and rewrites prompts on request."""
+    encoder_prompt: PromptStr = ""
+    """System prompt of encoders that read one."""
+    save_negative: bool = False
+    """Store the conditions of a negative prompt under `negative`, for CFG and
+    conditioning dropout."""
+    default_negative_prompt: str = " "
+    """The negative prompt of training rows, and of requests without one."""
 
     posterior_fields: ClassVar[tuple[str, ...]] = ("clean_latents",)
     """Prepared fields that may hold a `[2, ...]` posterior. A tuple of tensors
@@ -254,6 +280,44 @@ class BaseProcessor(Config, ABC):
         """One preview image of a decoded row, for logs and reports."""
         return decoded["clean_image"]
 
+    def negative_prompt(self, requested: str | None = None) -> str | None:
+        """The negative prompt to encode: none without `save_negative`, else
+        the request's, or `default_negative_prompt` when it is empty."""
+        if not self.save_negative:
+            return None
+        return requested or self.default_negative_prompt
+
+    async def encode_prompts(
+        self,
+        prompt: str,
+        negative: str | None = None,
+        images: Sequence[Tensor] = (),
+        negative_images: Sequence[Tensor] = (),
+    ) -> Row:
+        """The preset's conditions of `prompt`, the prompt itself as `prompt`,
+        and the conditions of `negative` under `negative` when there is one."""
+        encode = self.preset.encode_prompt
+        if negative is None:
+            conditions = await encode(prompt, images, self.encoder_prompt)
+            return conditions | {"prompt": prompt}
+        async with asyncio.TaskGroup() as tasks:
+            positive = tasks.create_task(encode(prompt, images, self.encoder_prompt))
+            uncond = tasks.create_task(
+                encode(negative, negative_images, self.encoder_prompt)
+            )
+        return positive.result() | {"prompt": prompt, "negative": uncond.result()}
+
+    async def caption(self, row: Row, image: Tensor, instruction: str) -> str:
+        """The row's prompt, or what `llm` answers to `instruction` about
+        `image` when the row has none."""
+        if (prompt := row.get("prompt")) is not None:
+            return prompt
+        if self.llm is None:
+            raise ValueError(
+                f"Row {row.get('key')!r} has no prompt. Set 'llm' to caption it."
+            )
+        return await self.chat_completion(instruction, (image,))
+
     async def chat_completion(
         self,
         prompt: str,
@@ -301,8 +365,6 @@ if __name__ == "__main__":
 
     class _ToyTask(package.BaseProcessor):
         task: Literal["toy"] = "toy"
-        save_negative: bool = False
-        default_negative_prompt: str = " "
 
         async def prepare_training_row(self, row: Row) -> Row:
             return row
@@ -338,4 +400,26 @@ if __name__ == "__main__":
         assert "multiples of 32" in str(error)
     else:
         raise AssertionError("a size off the token grid must be rejected")
-    print("[green]release defaults, token geometry, noise and resample ok[/green]")
+
+    # FC1's negative rule: nothing without save_negative, an empty request
+    # takes the default. Both prompts are encoded; only the positive is kept
+    # as the effective prompt.
+    assert explicit.negative_prompt("ugly") is None
+    assert task.negative_prompt("ugly") == "ugly" and task.negative_prompt("") == " "
+    text = asyncio.run(task.encode_prompts("a cat", task.negative_prompt("ugly")))
+    assert text["prompt"] == "a cat" and text["prompt_embeds"].shape == (1, 5, 4)
+    assert text["negative"]["prompt_embeds"].shape == (1, 4, 4)
+    assert "prompt" not in text["negative"]
+    assert "negative" not in asyncio.run(explicit.encode_prompts("a cat"))
+    assert asyncio.run(task.caption(Row(key="k", prompt="p"), noise, "?")) == "p"
+    for check in (
+        lambda: asyncio.run(task.caption(Row(key="k7"), noise, "describe")),
+        lambda: require(Row(key="k7", prompt=None), "prompt", "clean_image"),
+    ):
+        try:
+            check()
+        except ValueError as error:
+            assert "'k7'" in str(error), error
+        else:
+            raise AssertionError("a missing field must name the row")
+    print("[green]release defaults, geometry, noise, resample, prompts ok[/green]")

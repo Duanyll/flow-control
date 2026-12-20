@@ -20,6 +20,9 @@ BUILTINS = (
     "vaes.ideogram4",
     "presets.flux1",
     "tasks.t2i",
+    "tasks.tiled_t2i",
+    "tasks.t2i_control",
+    "tasks.inpaint",
 )
 """Implementation modules relative to this package, loaded by `register_builtins()`.
 Encoders and VAEs come before the presets that bind them."""
