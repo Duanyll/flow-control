@@ -1,5 +1,6 @@
 """Exercise the checked-in jobs together, including their metadata and ordering."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -85,3 +86,14 @@ def test_online_matches_materialized_updates(tmp_path: Path) -> None:
         assert (tmp_path / "cached" / preview).read_bytes() == (
             tmp_path / "online" / preview
         ).read_bytes()
+    # Each validation step is a merged report: a line per sample, no rank part.
+    for name in ("cached", "online"):
+        report = tmp_path / name / "step_0000002"
+        lines = map(json.loads, (report / "metrics.jsonl").read_text().splitlines())
+        assert [(line["key"], line["index"], line["rank"]) for line in lines] == [
+            ("dog.png", 0, 0),
+            ("mug.png", 1, 0),
+        ]
+        meta = json.loads((report / "meta.json").read_text())
+        assert (meta["rows"], meta["ranks"]) == (2, 1)
+        assert not list(report.glob("metrics-*.jsonl"))
