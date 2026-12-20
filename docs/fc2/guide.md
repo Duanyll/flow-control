@@ -137,7 +137,7 @@ Set `trainable: true` on the actor to train the base. A `full` variant can clone
 }
 ```
 
-Use `{"type":"cfg","scale":3,"negative_condition":"positive","negative":{"type":"model","variant":"uncond"}}` as the prediction. `Ideogram4DiT` uses the origin of the weights to omit the text tokens on this branch, including through aliases and EMA. Supply Diffusers transformer directories and prepared conditions. There is no Ideogram preset or raw FP8 checkpoint converter here.
+Use `{"type":"cfg","scale":3,"negative_condition":"positive","negative":{"type":"model","variant":"uncond"}}` as the prediction. `Ideogram4DiT` uses the origin of the weights to omit the text tokens on this branch, including through aliases and EMA. Its default `loader` and `uncond` variant are the two transformers of the weight-only fp8 release, dequantized to `loader.dtype` as they load (`ModelLoader.dequantize`); the `ideogram4` preset binds `ideogram4_encoder` and `ideogram4_vae`.
 
 ## Deployment
 
