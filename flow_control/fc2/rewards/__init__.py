@@ -1,30 +1,42 @@
-"""Per-candidate reward components and pairwise preferences."""
+"""Reward contracts. Implementations register from the modules in `BUILTINS`."""
 
 from .base import (
     ActorScorer,
     BaseJudge,
     BaseScorer,
-    ImageReward,
     Judge,
+    RewardModel,
     Scorer,
     Scorers,
+    component_labels,
+    component_weights,
     judge_registry,
+    score_all,
     scorer_registry,
 )
-from .brightness import BrightnessReward
-from .vision import VisionJudge, VisionScorer
+from .normalize import BaseNormalize, Normalize, normalize_registry
+
+BUILTINS = (
+    "scorers.brightness",
+    "scorers.vision",
+)
+"""Implementation modules relative to this package, loaded by `register_builtins()`."""
 
 __all__ = [
+    "BUILTINS",
     "ActorScorer",
     "BaseJudge",
+    "BaseNormalize",
     "BaseScorer",
-    "BrightnessReward",
-    "ImageReward",
     "Judge",
+    "Normalize",
+    "RewardModel",
     "Scorer",
     "Scorers",
-    "VisionJudge",
-    "VisionScorer",
+    "component_labels",
+    "component_weights",
     "judge_registry",
+    "normalize_registry",
+    "score_all",
     "scorer_registry",
 ]

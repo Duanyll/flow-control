@@ -1,10 +1,10 @@
-"""One prompt batch per optimizer step. Sampling and scoring can run on other actors."""
+"""One prompt batch per update. Sampling and scoring can run on other actors."""
 
 import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from functools import partial
-from typing import Literal
+from typing import Any
 
 from pydantic import PositiveInt
 
@@ -12,23 +12,16 @@ from flow_control.fc2.data import Reader, Source
 from flow_control.fc2.models import DiT
 from flow_control.fc2.processors import Processor
 from flow_control.fc2.rollouts import RolloutProgram, rollout_seed
-from flow_control.fc2.runtime import (
-    Actor,
-    Entry,
-    Row,
-    current,
-    entry_registry,
-    for_each,
-)
+from flow_control.fc2.runtime import Actor, Entry, Row, current, for_each
 from flow_control.fc2.samplers import Sampler
-from flow_control.utils.logging import get_logger
 
-from .checkpoint import Checkpoint, saves
-from .ranking import rank_rows
-from .rollout_base import RolloutDynamics
-from .update import Microbatch, Update
-
-logger = get_logger(__name__)
+from ..checkpoint import Checkpoint, saves
+from ..dynamics.base import RolloutDynamics
+from ..metrics import report_ranking, report_update
+from ..plan import rollout_update
+from ..prompts import PromptSampling, prompt_indices
+from ..ranking import rank_rows
+from ..validation import Validation
 
 type Pending = list[asyncio.Task[list[Row]]]
 type Launch = Callable[[int, int], Awaitable[Pending]]
@@ -41,11 +34,13 @@ class BaseRollouts(Entry, ABC):
     rollout: RolloutProgram
     steps: PositiveInt
     prompts: PositiveInt = 1
+    prompt_sampling: PromptSampling = "chunked"
     micro_batch: PositiveInt = 1
     concurrency: PositiveInt = 4
     max_in_flight: PositiveInt | None = None
     seed: int = 0
     checkpoint: Checkpoint | None = None
+    validation: Validation | None = None
 
     def validate_actors(self, actors: Mapping[str, Actor]) -> None:
         self.dynamics.validate_policy(self.dynamics.dit.resolve(actors))
@@ -65,10 +60,12 @@ class BaseRollouts(Entry, ABC):
         """Return when every local program has released the sampling policy."""
         entries = current().world.entries
         groups: dict[int, asyncio.Task[list[Row]]] = {}
+        indices = prompt_indices(
+            self.prompt_sampling, len(reader), self.prompts, step, self.seed
+        )
 
         async def generate(prompt_id: int, sampled: asyncio.Event) -> list[Row]:
-            index = (step * self.prompts + prompt_id) % len(reader)
-            prompt = await reader.get(index)
+            prompt = await reader.get(indices[prompt_id])
             key = prompt["key"]
             group_seed = rollout_seed(self.seed, step, prompt_id, key)
 
@@ -113,33 +110,24 @@ class BaseRollouts(Entry, ABC):
     async def finish(groups: Pending) -> list[Row]:
         return [row for group in groups for row in await group]
 
-    async def update(self, rows: list[Row], step: int) -> float:
-        entries = current().world.entries
-        ranked, counts, batch = await rank_rows(self.rollout, rows)
-        total = len(batch.rewards)
-        if entries.rank == 0:
-            logger.info(
-                "batch %d  rows %d  trained %d  reward %.6g",
-                step,
-                total,
-                sum(counts),
-                float(batch.combined.mean()),
-            )
-        rounds = max(1, (max(counts) + self.micro_batch - 1) // self.micro_batch)
-
-        async def microbatches() -> AsyncIterator[Microbatch]:
-            group = self.dynamics.dit.get().shard_group
-            shard = group.size() if group is not None else 1
-            leader = entries.rank // shard * shard
-            replica_rows = max(counts[leader : leader + shard])
-            for start in range(0, rounds * self.micro_batch, self.micro_batch):
-                chunk = ranked[start : start + self.micro_batch]
-                # One graph per empty replica. Other shards join passively.
-                padding = entries.rank == leader and start >= replica_rows
-                yield Microbatch(chunk, padding=padding)
-
-        update = Update(microbatches(), self.seed, step, entries.size / total, rounds)
-        return await self.dynamics.update(update)
+    async def update(
+        self, rows: list[Row], step: int, state: Mapping[str, Any]
+    ) -> tuple[dict[str, float], dict[str, Any]]:
+        """Train on one scored prompt batch. Returns the metrics of its last
+        update and the state the dynamics carries to the next batch."""
+        ranking = await rank_rows(self.rollout, rows)
+        report_ranking(self.rollout, ranking, step)
+        update = await rollout_update(
+            self.dynamics,
+            ranking.rows,
+            len(ranking.batch.rewards),
+            seed=self.seed,
+            step=step,
+            micro_batch=self.micro_batch,
+            state=state,
+        )
+        metrics = await self.dynamics.update(update)
+        return metrics, await self.dynamics.finish(ranking.rows, update)
 
     async def main(self) -> float | None:
         policy = self.dynamics.dit.get()
@@ -154,7 +142,6 @@ class BaseRollouts(Entry, ABC):
             return await self._run(reader, policy)
 
     async def _run(self, reader: Reader, policy: DiT) -> float | None:
-        entries = current().world.entries
         plan = dict(
             size=len(reader),
             prompts=self.prompts,
@@ -163,8 +150,13 @@ class BaseRollouts(Entry, ABC):
         )
         checkpoint = self.checkpoint
         step = 0
+        state = self.dynamics.initial_state()
         if checkpoint and checkpoint.resume:
-            step = await checkpoint.restore(policy, plan)
+            step, saved = await checkpoint.restore(policy, plan)
+            state = {**state, **saved}
+        validation = self.validation
+        if validation is not None:
+            await validation.run(step, start=True, reward=self.rollout.scorers)
         loss = None
         # Resume re-samples from the committed step. Pending scores and
         # prefetched candidates live only for the duration of this entry.
@@ -175,48 +167,13 @@ class BaseRollouts(Entry, ABC):
             capacity = asyncio.Semaphore(self.max_in_flight or 2 * self.concurrency)
             launch = partial(self.start, reader, tasks, capacity)
             async for rows in self.batches(step, launch):
-                loss = await self.update(rows, step)
+                metrics, state = await self.update(rows, step, state)
                 del rows
                 await policy.update_epoch()
                 step += 1
-                if entries.rank == 0:
-                    logger.info("step %d/%d  train/loss %.7g", step, self.steps, loss)
-                await save(step)
+                loss = metrics["loss"]
+                report_update(step, self.steps, metrics)
+                await save(step, state)
+                if validation is not None:
+                    await validation.run(step, reward=self.rollout.scorers)
         return loss
-
-
-@entry_registry.register("bulk")
-class BulkRollouts(BaseRollouts):
-    type: Literal["bulk"] = "bulk"
-    placement: str | None = None
-
-    async def batches(self, start: int, launch: Launch) -> AsyncIterator[list[Row]]:
-        for step in range(start, self.steps):
-            async with current().placement(self.placement):
-                if self.placement is None:
-                    await current().world.entries.barrier()
-                rows = await self.finish(await launch(step, step))
-            yield rows
-            del rows
-
-
-@entry_registry.register("lookahead")
-class LookaheadRollouts(BaseRollouts):
-    """Fixed placement. Work after sampled() may overlap the optimizer update."""
-
-    type: Literal["lookahead"] = "lookahead"
-
-    async def batches(self, start: int, launch: Launch) -> AsyncIterator[list[Row]]:
-        pending = None
-        for step in range(start, self.steps):
-            # All updates to the shared policy must finish before sampling.
-            await current().world.entries.barrier()
-            version = start if pending is None else step - 1
-            groups = await launch(step, version)
-            if pending is not None:
-                # The reward gather in update also ensures that all entries
-                # have finished reading the policy for the next batch.
-                yield await self.finish(pending)
-            pending = groups
-        if pending is not None:
-            yield await self.finish(pending)

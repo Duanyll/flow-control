@@ -20,12 +20,10 @@ from flow_control.fc2.models import (
 from flow_control.fc2.models.arch.flux1.base import Flux1DiT
 from flow_control.fc2.models.arch.ideogram4 import Ideogram4DiT
 from flow_control.fc2.runtime import ActorName, Binding, Entry, Row, Runtime, switch
-from flow_control.fc2.samplers import (
-    CfgPrediction,
-    EulerTransition,
-    GridSampler,
-    ModelPrediction,
-)
+from flow_control.fc2.samplers.predictions.cfg import CfgPrediction
+from flow_control.fc2.samplers.predictions.model import ModelPrediction
+from flow_control.fc2.samplers.trajectories.grid import GridSampler
+from flow_control.fc2.samplers.transitions.euler import EulerTransition
 
 
 def write_tiny_flux(path: Path) -> None:

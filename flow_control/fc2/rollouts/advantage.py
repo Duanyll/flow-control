@@ -18,6 +18,7 @@ class RewardBatch:
     weights: Tensor  # [components]
     prompt_ids: Tensor  # [rows], one id per occurrence in the prompt plan
     fields: dict[str, Tensor]  # optional scalar columns, one value per row
+    raw: Tensor | None = None  # [rows, components] as the scorers returned them
 
     @property
     def combined(self) -> Tensor:

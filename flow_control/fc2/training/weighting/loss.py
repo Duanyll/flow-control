@@ -1,24 +1,15 @@
-"""Sample noise levels and weight the corresponding per-example losses."""
+"""Weight a per-example loss by the noise level it was drawn at."""
 
 import math
 from abc import ABC, abstractmethod
 from typing import Annotated, Literal
 
 import torch
-from pydantic import NonNegativeFloat, SerializeAsAny
+from pydantic import SerializeAsAny
 from torch import Tensor
 
 from flow_control.fc2.runtime import Config
 from flow_control.utils.registry import Registry, RegistryUnion
-
-
-class LogitNormalTimestep(Config):
-    type: Literal["logit_normal"] = "logit_normal"
-    mean: float = 0.0
-    std: NonNegativeFloat = 1.0
-
-    def sample(self, generator: torch.Generator) -> Tensor:
-        return torch.normal(self.mean, self.std, size=(), generator=generator).sigmoid()
 
 
 class BaseLossWeighting(Config, ABC):

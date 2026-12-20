@@ -1,28 +1,28 @@
 """Flow-matching updates on prepared rows, independent of how the rows were made."""
 
-import asyncio
 import hashlib
 from functools import partial
 from typing import Literal
 
 import torch
 from pydantic import Field
-from torch import Tensor
 
 from flow_control.fc2.models import DiT
-from flow_control.fc2.runtime import ActorName, Config, Row, upload
-from flow_control.fc2.samplers import ModelPrediction, Prediction
+from flow_control.fc2.runtime import Row, upload
+from flow_control.fc2.samplers import Prediction
+from flow_control.fc2.samplers.predictions.model import ModelPrediction
 
-from .update import Update, optimize
-from .weighting import LogitNormalTimestep, LossWeighting, UniformLossWeighting
+from ..update import LossOutput, Update
+from ..weighting.loss import LossWeighting, UniformLossWeighting
+from ..weighting.timestep import LogitNormalTimestepWeighting, TimestepWeighting
+from .base import BaseDynamics
 
 
-class SFT(Config):
+class SFT(BaseDynamics):
     type: Literal["sft"] = "sft"
-    dit: ActorName[DiT]
-    timestep: LogitNormalTimestep = LogitNormalTimestep()
-    weighting: LossWeighting = UniformLossWeighting()
-    prediction: Prediction = ModelPrediction()
+    timestep_weighting: TimestepWeighting = LogitNormalTimestepWeighting()
+    loss_weighting: LossWeighting = UniformLossWeighting()
+    train_predictor: Prediction = ModelPrediction()
     cfg_drop_prob: float = Field(default=0.0, ge=0.0, le=1.0)
 
     def point(self, row: Row, model: DiT, batch: Update) -> Row:
@@ -43,7 +43,7 @@ class SFT(Config):
                 row = row | row["negative"]
 
         device = model.device
-        fields = model.condition_keys | self.prediction.extra_inputs
+        fields = model.condition_keys | self.train_predictor.extra_inputs
         conditions = row.pick(*fields).to(device)
         clean = upload(row["clean_latents"], device).float()
         noise = torch.randn(
@@ -54,7 +54,7 @@ class SFT(Config):
         )
         # Sigma and loss weighting are CPU scalars. Only the model chooses its
         # forward precision. Noise, interpolation, target and loss stay in fp32.
-        sigma = self.timestep.sample(rng("sigma"))
+        sigma = self.timestep_weighting.sample_timesteps(1, rng("sigma"))
         t = sigma.item()
         return (
             row
@@ -64,24 +64,15 @@ class SFT(Config):
                 "noise": noise,
                 "sigma": t,
                 "noisy_latents": (1 - t) * clean + t * noise,
-                "loss_weight": self.weighting.get_weights(sigma).item(),
+                "sigma_weight": self.loss_weighting.get_weights(sigma).item(),
             }
         )
 
-    async def _loss_sum(self, model: DiT, rows: list[Row], batch: Update) -> Tensor:
-        async def loss(row: Row) -> Tensor:
-            point = self.point(row, model, batch)
-            predict = self.prediction.start(partial(model.velocity, grad=True))
-            velocity = await predict(point)
-            target = point["noise"] - point["clean_latents"]
-            return (velocity.float() - target).square().mean() * point["loss_weight"]
-
-        # One shared forward may produce several velocities. Its whole graph
-        # must be consumed by a single backward, even with nested predictions.
-        async with asyncio.TaskGroup() as tasks:
-            jobs = [tasks.create_task(loss(row)) for row in rows]
-        return torch.stack([job.result() for job in jobs]).sum()
-
-    async def update(self, batch: Update) -> float:
+    async def loss(self, row: Row, batch: Update) -> LossOutput:
         model = self.dit.get()
-        return await optimize(model, batch, partial(self._loss_sum, model, batch=batch))
+        point = self.point(row, model, batch)
+        predict = self.train_predictor.start(partial(model.velocity, grad=True))
+        velocity = await predict(point)
+        target = point["noise"] - point["clean_latents"]
+        error = (velocity.float() - target).square().mean()
+        return LossOutput(error * point["sigma_weight"])

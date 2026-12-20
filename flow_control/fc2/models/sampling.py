@@ -3,7 +3,8 @@
 from functools import partial
 
 from flow_control.fc2.runtime import ActorName, Config, Row, rpc
-from flow_control.fc2.samplers import GridSampler, Sampler
+from flow_control.fc2.samplers import Sampler, begin
+from flow_control.fc2.samplers.trajectories.grid import GridSampler
 
 from .dit import DiT, Trajectory
 
@@ -27,10 +28,18 @@ class Sampling(Config):
         )
         return (row.pick(*fields),)
 
-    @rpc(on="dit", inputs="project")
-    async def __call__(self, row: Row) -> Row:
+    async def run(self, row: Row) -> Row:
+        """Run the trajectory on this rank and return the sampler's state.
+
+        The row may carry what cannot leave the rank, such as a `Replay`.
+        """
         velocity = partial(self.dit.get().velocity, variant=self.variant)
-        run = self.sampler.start(velocity)
+        advance = self.sampler.start(velocity)
         # The model's scratch space is born here, beside the weights, and every
         # branch of this trajectory shares it. Nothing else outlives the call.
-        return Row(latents=await run(row | {"trajectory": Trajectory()}))
+        return await advance(begin(row) | {"trajectory": Trajectory()})
+
+    @rpc(on="dit", inputs="project")
+    async def __call__(self, row: Row) -> Row:
+        state = await self.run(row)
+        return Row(latents=state["noisy_latents"], sigmas=state.get("sigmas", ()))

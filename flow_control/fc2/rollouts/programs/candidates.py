@@ -7,7 +7,13 @@ from collections.abc import Callable
 from pydantic import PositiveInt
 
 from flow_control.fc2.processors import BaseProcessor
-from flow_control.fc2.rewards import Scorers
+from flow_control.fc2.rewards import (
+    BaseScorer,
+    Scorers,
+    component_labels,
+    component_weights,
+    score_all,
+)
 from flow_control.fc2.runtime import Row
 
 from ..base import BaseRolloutProgram, SampleOne, rollout_seed
@@ -18,10 +24,16 @@ class CandidateRolloutProgram(BaseRolloutProgram):
     reward: Scorers | None
 
     @property
+    def scorers(self) -> tuple[BaseScorer, ...]:
+        return self.reward or ()
+
+    @property
+    def labels(self) -> tuple[str, ...]:
+        return component_labels(self.scorers)
+
+    @property
     def weights(self) -> tuple[float, ...]:
-        return tuple(
-            weight for scorer in self.reward or () for weight in scorer.weights
-        )
+        return component_weights(self.scorers)
 
     async def run(
         self,
@@ -54,21 +66,9 @@ class CandidateRolloutProgram(BaseRolloutProgram):
     ) -> list[Row]:
         """Each candidate becomes available independently."""
 
-    async def score(self, row: Row) -> tuple[float, ...]:
-        if not self.reward:
-            return ()
-        async with asyncio.TaskGroup() as tasks:
-            scores = [tasks.create_task(scorer.score(row)) for scorer in self.reward]
-        columns = []
-        for scorer, job in zip(self.reward, scores, strict=True):
-            value = job.result()
-            values = value if isinstance(value, tuple) else (value,)
-            if len(values) != len(scorer.weights):
-                raise ValueError(
-                    f"{type(scorer).__name__} returned {len(values)} scores for {len(scorer.weights)} weights"
-                )
-            columns.extend(values)
-        return tuple(columns)
+    async def score(self, row: Row) -> tuple[tuple[float, ...], tuple[float, ...]]:
+        """Raw and normalized components of the scorers for one decoded candidate."""
+        return await score_all(self.scorers, row)
 
 
 async def decoded(row: Row, processor: BaseProcessor) -> Row:

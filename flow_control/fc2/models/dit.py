@@ -257,12 +257,11 @@ if __name__ == "__main__":
     from flow_control.fc2.models.slots import LoRAVariant
     from flow_control.fc2.models.variants import EmaVariant
     from flow_control.fc2.runtime import ActorName, Binding, Entry, Runtime
-    from flow_control.fc2.samplers import (
-        CfgPrediction,
-        EulerTransition,
-        GridSampler,
-        ModelPrediction,
-    )
+    from flow_control.fc2.samplers import begin
+    from flow_control.fc2.samplers.predictions.cfg import CfgPrediction
+    from flow_control.fc2.samplers.predictions.model import ModelPrediction
+    from flow_control.fc2.samplers.trajectories.grid import GridSampler
+    from flow_control.fc2.samplers.transitions.euler import EulerTransition
 
     class _Block(nn.Module):
         def __init__(self) -> None:
@@ -335,7 +334,8 @@ if __name__ == "__main__":
             sample = Sampling(dit=self.policy, sampler=sampler)
 
             # No trajectory: every forward builds. This is the reference.
-            reference = await sampler.start(actor.velocity)(row)
+            state = await sampler.start(actor.velocity)(begin(row))
+            reference = state["noisy_latents"]
             assert len(builds) == 6
             builds.clear()
             for _ in range(2):

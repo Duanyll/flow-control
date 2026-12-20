@@ -15,7 +15,7 @@
     "steps": 2,
     "batch": 2,
     "micro_batch": 1,
-    "dynamics": {"type": "sft", "dit": "policy", "prediction": "model"},
+    "dynamics": {"type": "sft", "dit": "policy", "train_predictor": "model"},
     "data": {"type": "plain_directory", "path": "examples/fc2/images"},
     "processor": {
       "task": "t2i",

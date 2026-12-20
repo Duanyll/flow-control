@@ -7,12 +7,11 @@ from pydantic import TypeAdapter
 from torch import Tensor
 
 from flow_control.fc2.runtime import Row
-from flow_control.fc2.samplers import (
-    CfgPrediction,
-    ModelPrediction,
-    MomentumPrediction,
-    Sampler,
-)
+from flow_control.fc2.samplers import Sampler, begin
+from flow_control.fc2.samplers.predictions.cfg import CfgPrediction
+from flow_control.fc2.samplers.predictions.model import ModelPrediction
+from flow_control.fc2.samplers.predictions.momentum import MomentumPrediction
+from flow_control.fc2.samplers.trajectories.grid import GridSampler
 
 
 def test_current_condition_and_branch_history() -> None:
@@ -59,9 +58,12 @@ def test_current_condition_and_branch_history() -> None:
             }
         )
         rebuilt = codec.validate_json(codec.dump_json(grid))
+        assert isinstance(rebuilt, GridSampler)
         assert "negative" in rebuilt.extra_inputs
         # The shift moves the midpoint to 3/4. CFG yields velocity -sigma.
-        assert (await rebuilt.start(velocity)(row)).item() == 0.25 + 0.75**2
+        state = await rebuilt.start(velocity)(begin(row))
+        assert state["noisy_latents"].item() == 0.25 + 0.75**2
+        assert state["sigma"] == 0 and state["sigmas"] == (1.0, 0.75, 0.0)
         assert row["noisy_latents"].item() == 0 and "sigma" not in row
 
     asyncio.run(check())

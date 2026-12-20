@@ -8,9 +8,11 @@ from typing import Any, Literal
 import aiohttp
 import torch
 from pydantic import NonNegativeFloat, PositiveFloat, PositiveInt, PrivateAttr
+from torch import Tensor
 
-from flow_control.fc2.runtime import Actor, Config, actor_registry, current
+from flow_control.fc2.runtime import Actor, Config, actor_registry, current, host
 
+from .messages import png_url
 from .server import VllmServer, socket_path
 
 
@@ -99,6 +101,10 @@ class LLMClient(Actor):
             )
             rt.resources.push_async_callback(self._disconnect, rank)
         return self._sessions[rank]
+
+    async def image_url(self, image: Tensor) -> str:
+        """An image part for this model: `[1, C, H, W]` in `[0, 1]` on any device."""
+        return await asyncio.to_thread(png_url, await host(image))
 
     async def chat_completion(
         self, messages: list[dict[str, Any]], options: ChatOptions | None = None

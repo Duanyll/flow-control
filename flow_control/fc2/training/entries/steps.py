@@ -15,10 +15,11 @@ from flow_control.fc2.processors import Processor
 from flow_control.fc2.runtime import Actor, Entry, current, entry_registry
 from flow_control.utils.logging import get_logger
 
-from .checkpoint import Checkpoint, saves
-from .sft import SFT
-from .update import Microbatch, Update
-from .validation import Validation
+from ..checkpoint import Checkpoint, saves
+from ..dynamics.sft import SFT
+from ..metrics import report_update
+from ..update import Microbatch, Update
+from ..validation import Validation
 
 logger = get_logger(__name__)
 
@@ -115,7 +116,7 @@ class Steps(Entry):
             )
             step = 0
             if self.checkpoint and self.checkpoint.resume:
-                step = await self.checkpoint.restore(model, plan)
+                step, _ = await self.checkpoint.restore(model, plan)
                 logger.info("Resumed step %d from %s", step, self.checkpoint.path)
             return await self._run(data, plan, step)
 
@@ -123,13 +124,15 @@ class Steps(Entry):
         world = current().world.entries
         model = self.dynamics.dit.get()
         loss = None
+        if self.validation is not None:
+            await self.validation.run(step, self._shared(data), start=True)
         async with saves(self.checkpoint, model, plan, self.steps) as save:
             async for epoch, indices, end_epoch in self._batches(len(data), step):
                 async with asyncio.TaskGroup() as tasks:
                     rows = self._rows(tasks, data, indices)
                     # FSDP averages across ranks. Use the true global count,
                     # including when the last round has an empty rank.
-                    loss = await self.dynamics.update(
+                    metrics = await self.dynamics.update(
                         Update(
                             rows,
                             self.seed,
@@ -140,18 +143,23 @@ class Steps(Entry):
                             ),
                         )
                     )
+                    loss = metrics["loss"]
                 step += 1
                 if end_epoch:
                     await model.update_epoch()
-                if world.rank == 0:
-                    logger.info("step %d/%d  train/loss %.7g", step, self.steps, loss)
+                report_update(step, self.steps, metrics)
                 await save(step)
                 if self.validation is not None:
-                    # Reuse the prepared reader. LMDB allows only one handle per process.
-                    shared = (
-                        data
-                        if self.data.prepared and self.validation.data == self.data
-                        else None
-                    )
-                    await self.validation.run(step, shared)
+                    await self.validation.run(step, self._shared(data))
         return loss
+
+    def _shared(self, data: Reader) -> Reader | None:
+        """Reuse the prepared reader. LMDB allows only one handle per process."""
+        validation = self.validation
+        if (
+            validation is not None
+            and self.data.prepared
+            and validation.data == self.data
+        ):
+            return data
+        return None

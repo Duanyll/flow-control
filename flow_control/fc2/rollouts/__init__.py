@@ -1,4 +1,5 @@
-"""Pure prompt programs, reward columns and advantage estimators."""
+"""Rollout program contracts and advantage estimators. Programs register from
+the modules in `BUILTINS`."""
 
 from .advantage import (
     AdvantageEstimator,
@@ -17,10 +18,15 @@ from .base import (
     rollout_registry,
     rollout_seed,
 )
-from .programs.pointwise import PointwiseRolloutProgram
-from .programs.round_robin import RoundRobinRolloutProgram
+
+BUILTINS = (
+    "programs.pointwise",
+    "programs.round_robin",
+)
+"""Implementation modules relative to this package, loaded by `register_builtins()`."""
 
 __all__ = [
+    "BUILTINS",
     "AdvantageEstimator",
     "Advantages",
     "BaseAdvantageEstimator",
@@ -28,10 +34,8 @@ __all__ = [
     "GdpoAdvantage",
     "GlobalAdvantage",
     "PerPromptAdvantage",
-    "PointwiseRolloutProgram",
     "RewardBatch",
     "RolloutProgram",
-    "RoundRobinRolloutProgram",
     "SampleOne",
     "advantage_registry",
     "rollout_registry",

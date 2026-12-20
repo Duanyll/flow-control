@@ -1,14 +1,20 @@
-"""Checkpoint a completed optimizer update. Only the actor sees live model state."""
+"""Checkpoint a completed optimizer update. Only the actor sees live model state.
+
+A snapshot pairs the model's training state with the entry's progress: the plan
+it must match on resume, the committed step and `state`, named JSON values the
+entry carries between updates on behalf of its algorithm.
+"""
 
 import asyncio
 import json
 import tempfile
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Mapping
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Protocol
 
 import torch
 import torch.distributed as dist
@@ -44,26 +50,43 @@ class Checkpoint(Config):
             tmp.replace(self.path)
 
     async def save(
-        self, model: LearnableMixin, plan: dict[str, int], step: int
+        self,
+        model: LearnableMixin,
+        plan: dict[str, int],
+        step: int,
+        state: Mapping[str, Any],
     ) -> asyncio.Future[Any] | None:
-        state = {**plan, "step": step}
+        progress = {**plan, "step": step, "state": dict(state)}
         if self.path.suffix == ".pt":
             await asyncio.to_thread(
-                self.write, {**state, "model": await model.training_state()}
+                self.write, {**progress, "model": await model.training_state()}
             )
             logger.info("Saved step %d to %s", step, self.path)
             return None
-        return asyncio.wrap_future(await _start_dcp(model, self.path, state))
+        return asyncio.wrap_future(await _start_dcp(model, self.path, progress))
 
-    async def restore(self, model: LearnableMixin, plan: dict[str, int]) -> int:
+    async def restore(
+        self, model: LearnableMixin, plan: dict[str, int]
+    ) -> tuple[int, dict[str, Any]]:
+        """The committed step and the named state saved with it."""
         if self.path.suffix != ".pt":
-            return await _load_dcp(model, self.path, plan)
-        state = await asyncio.to_thread(
-            torch.load, self.path, map_location="cpu", weights_only=True
-        )
-        _check_plan(self.path, state, plan)
-        await model.restore(state["model"])
-        return state["step"]
+            progress = await _load_dcp(model, self.path, plan)
+        else:
+            progress = await asyncio.to_thread(
+                torch.load, self.path, map_location="cpu", weights_only=True
+            )
+            _check_plan(self.path, progress, plan)
+            await model.restore(progress["model"])
+        return progress["step"], progress.get("state", {})
+
+
+_NO_STATE: Mapping[str, Any] = MappingProxyType({})
+
+
+class Save(Protocol):
+    async def __call__(self, step: int, state: Mapping[str, Any] = ...) -> None:
+        """Save `step` if it is due. `state` is the entry's named state as of
+        that step: JSON values, equal on every entry."""
 
 
 @asynccontextmanager
@@ -72,12 +95,12 @@ async def saves(
     model: LearnableMixin,
     plan: dict[str, int],
     target: int,
-) -> AsyncGenerator[Callable[[int], Awaitable[None]]]:
+) -> AsyncGenerator[Save]:
     """Save completed updates on the leader's clock. Keep one upload in flight."""
     last = time.monotonic()
     pending = None
 
-    async def save(step: int) -> None:
+    async def save(step: int, state: Mapping[str, Any] = _NO_STATE) -> None:
         nonlocal pending, last
         if checkpoint is None:
             return
@@ -87,7 +110,7 @@ async def saves(
             return
         if pending is not None:
             await asyncio.shield(pending)
-        pending = await checkpoint.save(model, plan, step)
+        pending = await checkpoint.save(model, plan, step, state)
         last = time.monotonic()
 
     try:
@@ -168,7 +191,7 @@ class _Writer(dcp.FileSystemWriter):
 
 
 @op.spmd
-def _start_dcp(model: LearnableMixin, root: Path, progress: dict[str, int]) -> Future:
+def _start_dcp(model: LearnableMixin, root: Path, progress: dict[str, Any]) -> Future:
     model.check_training_use()
     slot = _manifest(root, reserve=True)["slot"]
     writer = _Writer(
@@ -188,7 +211,9 @@ def _start_dcp(model: LearnableMixin, root: Path, progress: dict[str, int]) -> F
 
 
 @op.spmd
-def _load_dcp(model: LearnableMixin, root: Path, plan: dict[str, int]) -> int:
+def _load_dcp(
+    model: LearnableMixin, root: Path, plan: dict[str, int]
+) -> dict[str, Any]:
     model.check_training_use()
     header = _manifest(root)
     if not header:
@@ -206,4 +231,4 @@ def _load_dcp(model: LearnableMixin, root: Path, plan: dict[str, int]) -> int:
     except dcp.CheckpointException as error:
         raise RuntimeError(f"Cannot restore {root}") from error
     model.load_state_dict(state)
-    return header["step"]
+    return header

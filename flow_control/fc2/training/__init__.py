@@ -1,32 +1,27 @@
-"""Supervised and rollout training entries, objectives and update state."""
+"""Training contracts. Entries, dynamics and objectives register from the
+modules in `BUILTINS`."""
 
 from .checkpoint import Checkpoint
-from .grpo import GrpoDynamics
-from .nft import NftDynamics
-from .rollout_base import (
-    BaseRolloutDynamics,
-    RolloutDynamics,
-    rollout_dynamics_registry,
+from .update import LossOutput, Microbatch, Update, optimize, weighted_sum
+
+BUILTINS = (
+    "objectives.nft",
+    "dynamics.endpoint",
+    "dynamics.nft",
+    "dynamics.grpo",
+    "entries.steps",
+    "entries.bulk",
+    "entries.lookahead",
 )
-from .rollouts import BaseRollouts, BulkRollouts, LookaheadRollouts
-from .sft import SFT
-from .steps import Steps
-from .update import Microbatch, Update
-from .validation import Validation
+"""Implementation modules relative to this package, loaded by `register_builtins()`.
+Objectives come before the dynamics that default to them, dynamics before entries."""
 
 __all__ = [
-    "GrpoDynamics",
-    "NftDynamics",
-    "BaseRolloutDynamics",
-    "RolloutDynamics",
-    "rollout_dynamics_registry",
-    "BaseRollouts",
-    "BulkRollouts",
-    "LookaheadRollouts",
-    "SFT",
+    "BUILTINS",
     "Checkpoint",
-    "Steps",
+    "LossOutput",
     "Microbatch",
     "Update",
-    "Validation",
+    "optimize",
+    "weighted_sum",
 ]

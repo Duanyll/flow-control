@@ -87,5 +87,5 @@ The method returns the full non-streaming response. `ChatOptions` accepts provid
 ## Add a reward
 
 - Register a frozen `BaseScorer` with `scorer_registry`. Its `score(row)` returns a scalar or a tuple with one value per entry in its `weights` property. The rollout supplies a temporary `clean_image` alongside the row's prompt and candidate fields. Only numeric rewards are retained. `VisionScorer` sends a PNG and the prompt and expects a numeric reply.
-- For a model taking only pixels, implement `ImageReward` as an actor. A string `entry.rollout.reward` names that actor through `ActorScorer`. The actor may export `score` with `@rpc`.
+- For a model that scores rows, implement `RewardModel` as an actor: `score_batch(rows)` on the device thread, and `fields` for the row keys it reads. A string `entry.rollout.reward` names that actor through `ActorScorer`. The base exports `score` with `@rpc`.
 - Register a `BaseJudge` with `judge_registry` for pairwise comparisons. Its `judge(a, b)` returns a preference probability. The [round-robin program](rollouts.md#built-in-programs) owns pairing. It calls `prepare(row)` once per candidate to reuse representations across games. The built-in `VisionJudge` accepts two images per chat completion.

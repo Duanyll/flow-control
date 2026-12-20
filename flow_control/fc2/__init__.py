@@ -13,6 +13,7 @@ def register_builtins() -> None:
     from importlib import import_module
 
     for name in (
+        "samplers",
         "models",
         "llm",
         "processors",

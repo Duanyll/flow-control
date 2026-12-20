@@ -8,8 +8,10 @@ from typing import Annotated, Protocol
 from pydantic import SerializeAsAny
 
 from flow_control.fc2.processors import BaseProcessor
+from flow_control.fc2.rewards import BaseScorer
 from flow_control.fc2.runtime import Config, Row
-from flow_control.fc2.samplers import GridSampler, Sampler
+from flow_control.fc2.samplers import Sampler
+from flow_control.fc2.samplers.trajectories.grid import GridSampler
 from flow_control.utils.registry import Registry, RegistryUnion
 
 from .advantage import AdvantageEstimator, Advantages, PerPromptAdvantage, RewardBatch
@@ -34,9 +36,20 @@ class BaseRolloutProgram(Config, ABC):
     advantage: AdvantageEstimator = PerPromptAdvantage()
 
     @property
+    def labels(self) -> tuple[str, ...]:
+        """One name per reward component in the returned rows."""
+        return ("reward",)
+
+    @property
     def weights(self) -> tuple[float, ...]:
         """One weight per reward component in the returned rows."""
         return (1.0,)
+
+    @property
+    def scorers(self) -> tuple[BaseScorer, ...]:
+        """The scorers this program applies to each policy sample on its own.
+        Validation scores its previews with them unless told otherwise."""
+        return ()
 
     @abstractmethod
     async def run(
@@ -50,6 +63,10 @@ class BaseRolloutProgram(Config, ABC):
     ) -> list[Row]:
         """Return training rows with rewards. Optionally call sampled() as soon
         as subsequent work may overlap an update to the sampling policy.
+
+        `reward` holds one value per label, in the range the advantage reads.
+        `reward_raw`, when a row has it, holds the same components as their
+        scorers returned them.
         """
 
     @property

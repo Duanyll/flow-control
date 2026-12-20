@@ -21,8 +21,8 @@ class PointwiseRolloutProgram(CandidateRolloutProgram):
     ) -> list[Row]:
         async def evaluate_one(draw: asyncio.Task[Row]) -> Row:
             row = await draw
-            scores = await self.score(await decoded(row, processor))
-            return row | {"reward": scores}
+            raw, scores = await self.score(await decoded(row, processor))
+            return row | {"reward": scores, "reward_raw": raw}
 
         async with asyncio.TaskGroup() as tasks:
             jobs = [tasks.create_task(evaluate_one(draw)) for draw in draws]
