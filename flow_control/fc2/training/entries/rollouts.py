@@ -1,4 +1,10 @@
-"""One prompt batch per update. Sampling and scoring can run on other actors."""
+"""One prompt batch per step, trained in one or more optimizer updates. Sampling
+and scoring can run on other actors.
+
+Two counters run side by side. The step counts prompt batches: `steps`, the
+committed step of a checkpoint, `policy_version` and `Validation.every`. The
+log step of every event counts completed optimizer updates.
+"""
 
 import asyncio
 from abc import ABC, abstractmethod
@@ -20,7 +26,7 @@ from flow_control.fc2.runtime import Actor, Entry, Row, current, for_each
 from flow_control.fc2.samplers import Sampler
 
 from ..checkpoint import Checkpoint, saves
-from ..dynamics.base import RolloutDynamics
+from ..dynamics.base import RolloutDynamics, draw_posteriors
 from ..metrics import report_ranking, report_update
 from ..plan import rollout_update
 from ..prompts import PromptSampling, check_prompts, prompt_indices
@@ -37,11 +43,19 @@ class BaseRollouts(Entry, ABC):
     dynamics: RolloutDynamics
     rollout: RolloutProgram
     steps: PositiveInt
+    """Prompt batches to train on."""
     prompts: PositiveInt = 1
     prompt_sampling: PromptSampling = "chunked"
     plan: Plan = AutoPlan()
     """The order of each pass over the prompts that `chunked` reads."""
+    train_batch_size: PositiveInt = 4
+    """Training rows per optimizer update, counted over all entries. The last
+    update of a pass over a prompt batch takes the rows that are left."""
+    num_inner_epochs: PositiveInt = 1
+    """Passes over each prompt batch. Every pass reorders the candidates and
+    expands them again, so an endpoint objective draws fresh timesteps."""
     micro_batch: PositiveInt = 1
+    """Training rows sharing one backward on each entry."""
     concurrency: PositiveInt = 4
     max_in_flight: PositiveInt | None = None
     seed: int = 0
@@ -50,7 +64,14 @@ class BaseRollouts(Entry, ABC):
     run: Run | None = None
 
     def validate_actors(self, actors: Mapping[str, Actor]) -> None:
-        self.dynamics.validate_policy(self.dynamics.dit.resolve(actors))
+        policy = self.dynamics.dit.resolve(actors)
+        self.dynamics.validate_policy(policy)
+        validation = self.validation
+        # The dynamics judges only what validation draws from its own policy.
+        if validation is None or validation.sampling.dit.name != self.dynamics.dit.name:
+            return
+        variants = validation.variants or (validation.sampling.variant,)
+        self.dynamics.validate_validation_variants(policy, variants)
 
     @abstractmethod
     def batches(self, start: int, launch: Launch) -> AsyncIterator[list[Row]]:
@@ -74,6 +95,11 @@ class BaseRollouts(Entry, ABC):
         async def generate(prompt_id: int, sampled: asyncio.Event) -> list[Row]:
             prompt = await reader.get(indices[prompt_id])
             key = prompt["key"]
+            # A cached row may store posteriors. Each batch that reads it
+            # draws its own latents.
+            prompt = draw_posteriors(
+                prompt, self.processor.posterior_fields, self.seed, step
+            )
             group_seed = rollout_seed(self.seed, step, prompt_id, key)
 
             async def sample_one(
@@ -118,25 +144,33 @@ class BaseRollouts(Entry, ABC):
         return [row for group in groups for row in await group]
 
     async def update(
-        self, rows: list[Row], step: int, state: Mapping[str, Any]
-    ) -> tuple[dict[str, float], dict[str, Any]]:
-        """Train on one scored prompt batch. Returns the metrics of its last
-        update joined with those of `finish`, and the state the dynamics
-        carries to the next batch."""
+        self, rows: list[Row], step: int, updates: int, state: Mapping[str, Any]
+    ) -> tuple[int, float | None, Mapping[str, Any]]:
+        """Train on the scored prompt batch `step`, `updates` optimizer updates
+        into the run. Returns the update count after it, the loss of its last
+        update and the state the dynamics carries to the next batch."""
         ranking = await rank_rows(self.rollout, rows)
-        report_ranking(self.rollout, ranking, step)
-        update = await rollout_update(
+        report_ranking(self.rollout, ranking, step, updates)
+        batch_updates = rollout_update(
             self.dynamics,
-            ranking.rows,
-            len(ranking.batch.rewards),
+            ranking,
             seed=self.seed,
             step=step,
+            train_batch_size=self.train_batch_size,
+            num_inner_epochs=self.num_inner_epochs,
             micro_batch=self.micro_batch,
             state=state,
         )
-        metrics = await self.dynamics.update(update)
-        state, finished = await self.dynamics.finish(ranking.rows, update)
-        return {**metrics, **finished}, state
+        loss = None
+        async for update in batch_updates:
+            metrics = await self.dynamics.update(update)
+            updates += 1
+            if update.last:
+                state, finished = await self.dynamics.finish(ranking.rows, update)
+                metrics = {**metrics, **finished}
+            report_update(step + 1, self.steps, metrics, updates)
+            loss = metrics["loss"]
+        return updates, loss, state
 
     @observed
     async def main(self) -> float | None:
@@ -167,11 +201,14 @@ class BaseRollouts(Entry, ABC):
             seed=self.seed,
         )
         checkpoint = self.checkpoint
-        step = 0
-        state = self.dynamics.initial_state()
+        step = updates = 0
+        state: Mapping[str, Any] = self.dynamics.initial_state()
         if checkpoint and checkpoint.resume:
+            # The update count is saved beside the step, so that a resumed run
+            # continues the log axis.
             step, saved = await checkpoint.restore(policy, plan)
-            state = {**state, **saved}
+            updates = saved.get("updates", 0)
+            state = {**state, **saved.get("dynamics", {})}
         validation = self.validation
         if validation is not None:
             await validation.run(step, start=True, reward=self.rollout.scorers)
@@ -185,14 +222,12 @@ class BaseRollouts(Entry, ABC):
             capacity = asyncio.Semaphore(self.max_in_flight or 2 * self.concurrency)
             launch = partial(self.start, reader, tasks, capacity)
             async for rows in self.batches(step, launch):
-                await events.step(step)
-                metrics, state = await self.update(rows, step, state)
+                await events.step(updates)
+                updates, loss, state = await self.update(rows, step, updates, state)
                 del rows
                 await policy.update_epoch()
                 step += 1
-                loss = metrics["loss"]
-                report_update(step, self.steps, metrics)
-                await save(step, state)
+                await save(step, {"updates": updates, "dynamics": state})
                 if validation is not None:
                     await validation.run(step, reward=self.rollout.scorers)
         return loss

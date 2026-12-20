@@ -9,7 +9,7 @@ uv run flow-control fc2 examples/fc2/grpo.jsonc
 
 ## Who owns a prompt?
 
-One update reads `entry.prompts` distinct rows, the same on every entry. With `prompt_sampling` `chunked` (default) they are the next rows of `entry.plan`'s order, one pass after another, so a batch's prompts are adjacent in cost. `independent` draws a fresh seeded random subset for every batch. Each prompt occurrence belongs to one entry rank, round-robin. That rank prepares its conditions once and calls the [program](../../flow_control/fc2/rollouts/base.py). The program controls fan-out within a group. Model calls follow actor placement.
+One step reads `entry.prompts` distinct rows, the same on every entry. With `prompt_sampling` `chunked` (default) they are the next rows of `entry.plan`'s order, one pass after another, so a batch's prompts are adjacent in cost. `independent` draws a fresh seeded random subset for every batch. Each prompt occurrence belongs to one entry rank, round-robin. That rank prepares its conditions once and calls the [program](../../flow_control/fc2/rollouts/base.py). The program controls fan-out within a group. Model calls follow actor placement.
 
 - `run(prompt, *, seed, sample_one, processor, sampled)` returns the rows to rank and train. Each carries a scalar or tuple `reward`. Keep temporary samples, scores and image tasks in local variables.
 - `sample_one(row, *, seed, sampler, variant=None)` initializes noise and calls the dynamics. Give each candidate a distinct seed. The input row, sampler and variant can differ across calls.
@@ -99,9 +99,13 @@ Each standard deviation uses population variance and adds `eps` (default 0.0001)
 
 A custom estimator can declare `fields` or a program can override `advantage_fields` to include numeric scalar row fields. They travel with the rewards as float32 columns, where FC1 gathered any Python value. Its `Advantages` holds one value per returned row and optional loss weights of the same shape in [0, 1]; other loss weights are rejected.
 
-An update's objective is the mean of `loss_weight * loss` over its training rows on all entries. Every training row of a candidate (an endpoint timestep, a replayed step) carries the candidate's full `loss_weight`. An advantage of zero can still produce a reconstruction or KL gradient. Zero-weight rows remain in the statistics and denominator and skip the training forward. Omit an opponent from the returned rows to exclude it from both. An all-zero-weight batch still takes an optimizer step, which can apply momentum or weight decay.
+A step trains on one prompt batch in `num_inner_epochs` passes (default 1). Each pass reorders the candidates with a seeded permutation and expands every candidate into its training rows again: an endpoint objective draws fresh timesteps, GRPO replays a rollout's stochastic steps in trajectory order. A candidate's rows stay together. An optimizer update takes the next `train_batch_size` rows of the pass (default 4), counted over all entries, and the last update of a pass takes what is left. `rollout_update` in [plan.py](../../flow_control/fc2/training/plan.py) derives the order from the seed, the step, the pass and the candidates' keys, so it does not depend on how many entries share the batch.
 
-`micro_batch` limits rows sharing one backward per entry. A replica with no work in a round participates through one minimal zero-gradient forward. Use the default deferred gradient reduction for variable forward counts.
+An update's objective is the mean of `loss_weight * loss` over its training rows on all entries. Every training row of a candidate (an endpoint timestep, a replayed step) carries the candidate's full `loss_weight`. An advantage of zero can still produce a reconstruction or KL gradient. Zero-weight rows remain in the statistics, hold their place in the order, count in their update's denominator and skip the training forward. Omit an opponent from the returned rows to exclude it from all of these. An update whose rows all have zero weight still takes an optimizer step, which can apply momentum or weight decay.
+
+`micro_batch` limits rows sharing one backward per entry. The entries exchange how many rows each candidate expands to, so every entry runs the same backward rounds in every update, whichever entry holds the rows. A replica with no work in a round participates through one minimal zero-gradient forward. Use the default deferred gradient reduction for variable forward counts.
+
+`entry.steps`, the committed step of a checkpoint, `policy_version` and `validation.every` count prompt batches. Metrics are logged against the count of completed optimizer updates: `rollout/*` at the count before a batch trains and `train/*` once per update. A checkpoint stores that count beside the step, so a resumed run continues the axis.
 
 ## Scheduling and recovery
 

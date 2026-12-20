@@ -30,15 +30,28 @@ class Microbatch:
 
 @dataclass(frozen=True)
 class Update:
-    """The local share of an update. Every entry executes the same number of rounds."""
+    """The local share of one optimizer update. Every entry executes the same
+    number of rounds."""
 
     rows: AsyncIterator[Microbatch]
     seed: int
     epoch: int
+    """The epoch of a supervised update, the prompt batch of a rollout update."""
     loss_scale: float
+    """The entry count over the rows of this update on all entries. Gradient
+    reduction averages over the entries, so the update's loss is the mean of
+    `loss_weight * loss` over those rows."""
     rounds: int
     state: Mapping[str, Any] = field(default_factory=dict)
     """What the dynamics carries between prompt batches, as of this update."""
+    batch_rows: int | None = None
+    """Training rows of one pass over the prompt batch, on all entries and with
+    zero-weight rows. None outside rollout training."""
+    train_batch_size: int | None = None
+    """The rows per update a rollout entry asked for. The last update of a pass
+    holds what is left of `batch_rows`."""
+    last: bool = True
+    """Nothing else trains on this prompt batch after this update."""
 
 
 def weighted_sum(rows: list[Row], losses: list[Tensor]) -> Tensor:
