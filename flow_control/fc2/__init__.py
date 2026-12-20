@@ -13,15 +13,19 @@ def register_builtins() -> None:
     from importlib import import_module
 
     for name in (
+        "observability",
         "samplers",
         "models",
         "llm",
         "processors",
         "data",
-        "inference",
         "rewards",
+        "inference",
         "rollouts",
         "training",
+        "entries",
+        "serving",
+        "tools",
     ):
         package = import_module(f"{__name__}.{name}")
         for module in getattr(package, "BUILTINS", ()):

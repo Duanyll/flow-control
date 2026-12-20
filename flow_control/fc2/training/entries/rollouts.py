@@ -10,6 +10,8 @@ from pydantic import PositiveInt
 
 from flow_control.fc2.data import Reader, Source
 from flow_control.fc2.models import DiT
+from flow_control.fc2.observability import events
+from flow_control.fc2.observability.run import Run, observed
 from flow_control.fc2.processors import Processor
 from flow_control.fc2.rollouts import RolloutProgram, rollout_seed
 from flow_control.fc2.runtime import Actor, Entry, Row, current, for_each
@@ -41,6 +43,7 @@ class BaseRollouts(Entry, ABC):
     seed: int = 0
     checkpoint: Checkpoint | None = None
     validation: Validation | None = None
+    run: Run | None = None
 
     def validate_actors(self, actors: Mapping[str, Actor]) -> None:
         self.dynamics.validate_policy(self.dynamics.dit.resolve(actors))
@@ -129,6 +132,7 @@ class BaseRollouts(Entry, ABC):
         metrics = await self.dynamics.update(update)
         return metrics, await self.dynamics.finish(ranking.rows, update)
 
+    @observed
     async def main(self) -> float | None:
         policy = self.dynamics.dit.get()
         policy.check_training_mesh()
@@ -167,6 +171,7 @@ class BaseRollouts(Entry, ABC):
             capacity = asyncio.Semaphore(self.max_in_flight or 2 * self.concurrency)
             launch = partial(self.start, reader, tasks, capacity)
             async for rows in self.batches(step, launch):
+                await events.step(step)
                 metrics, state = await self.update(rows, step, state)
                 del rows
                 await policy.update_epoch()

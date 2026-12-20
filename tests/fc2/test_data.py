@@ -13,7 +13,8 @@ from PIL import Image
 from torch import Tensor, nn
 
 from flow_control.fc2 import register_builtins
-from flow_control.fc2.data import CacheSource, PlainDirectorySource
+from flow_control.fc2.data.sources.cache import CacheSource
+from flow_control.fc2.data.sources.plain_directory import PlainDirectorySource
 from flow_control.fc2.processors.encoders.base import TextEncoder
 from flow_control.fc2.processors.encoders.clip_t5 import CLIPTextEncoder, T5TextEncoder
 from flow_control.fc2.processors.vaes.flux1 import Flux1VAE

@@ -7,6 +7,9 @@ from typing import Any, Literal
 from pydantic import PositiveInt, field_validator
 from torch import Tensor
 
+from flow_control.fc2.data import Source
+from flow_control.fc2.data.cache.writer import CacheOutput
+from flow_control.fc2.observability.run import Run, observed
 from flow_control.fc2.processors import Processor
 from flow_control.fc2.runtime import (
     Entry,
@@ -17,12 +20,10 @@ from flow_control.fc2.runtime import (
     host,
 )
 
-from .cache import CacheWriter
-from .readers import CacheSource, Source
 
-
-async def _payload(value: Any) -> Any:
-    """Save ordinary CPU values, including any nested negative conditions."""
+async def payload(value: Any) -> Any:
+    """What a cache stores of a row value: plain CPU values, nested conditions
+    included."""
     if isinstance(value, Tensor):
         tensor = await host(value)
         # torch.save serializes the entire storage backing a view. CPU-only
@@ -31,9 +32,9 @@ async def _payload(value: Any) -> Any:
             return tensor.clone()
         return tensor
     if isinstance(value, Row):
-        return {k: await _payload(v) for k, v in value.items()}
+        return {k: await payload(v) for k, v in value.items()}
     if isinstance(value, tuple):
-        return tuple([await _payload(v) for v in value])
+        return tuple([await payload(v) for v in value])
     return value
 
 
@@ -42,8 +43,9 @@ class Preprocess(Entry):
     type: Literal["preprocess"] = "preprocess"
     data: Source
     processor: Processor
-    output: CacheSource
+    output: CacheOutput
     concurrency: PositiveInt = 4
+    run: Run | None = None
 
     @field_validator("data")
     @classmethod
@@ -52,6 +54,7 @@ class Preprocess(Entry):
             raise ValueError("Preprocess requires raw input rows")
         return data
 
+    @observed
     async def main(self) -> None:
         if current().world.entries.rank:
             # One writer owns the cache. Other ranks continue serving encoders.
@@ -66,10 +69,11 @@ class Preprocess(Entry):
             # All writes and cleanup share one lane. A cancelled to_thread can
             # leave a write running, so cleanup must queue behind those writes.
             with ThreadPoolExecutor(max_workers=1) as pool:
-                writer = await loop.run_in_executor(pool, CacheWriter, self.output.path)
+                await loop.run_in_executor(pool, self.output.prepare)
+                writer = await loop.run_in_executor(pool, self.output.writer)
 
                 async def process(index: int) -> None:
-                    row = await _payload(await rows.get(index))
+                    row = await payload(await rows.get(index))
                     await loop.run_in_executor(pool, writer.write, row)
 
                 try:

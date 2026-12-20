@@ -8,7 +8,7 @@ import pytest
 import torch
 from torch.distributed.checkpoint.format_utils import dcp_to_torch_save
 
-from flow_control.fc2.data.cache import CacheWriter
+from flow_control.fc2.data.cache.writer import CacheWriter
 from flow_control.fc2.runtime import Runtime
 from flow_control.fc2.training.entries.steps import Steps
 

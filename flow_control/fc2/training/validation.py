@@ -5,12 +5,12 @@ from collections.abc import Sequence
 from pydantic import PositiveInt
 
 from flow_control.fc2.data import Reader
-from flow_control.fc2.inference import ImageGeneration
+from flow_control.fc2.inference.batch import BatchGeneration
 from flow_control.fc2.rewards import BaseScorer
 from flow_control.fc2.runtime import current
 
 
-class Validation(ImageGeneration):
+class Validation(BatchGeneration):
     every: PositiveInt
     at_start: bool = False
     """Also validate the weights training starts or resumes from."""
@@ -29,6 +29,6 @@ class Validation(ImageGeneration):
         trains on, for a validation that scores what it draws."""
         if self.at_start if start else step % self.every == 0:
             async with current().placement(self.placement):
-                await self.generate(self.output / f"step_{step:07d}", shared)
+                await self.generate(self.output.path / f"step_{step:07d}", shared)
                 if self.placement is None:
                     await current().world.entries.barrier()

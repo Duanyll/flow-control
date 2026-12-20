@@ -4,7 +4,7 @@ Paths below are relative to `flow_control/fc2/` unless specified. The [runtime](
 
 ## Data and preprocessing
 
-`data/readers.py` has the async `Reader`, source registry, inline rows, captioned images and cache source. `data/cache.py` reads directory, LMDB and packed tar caches and writes directories. `data/preprocess.py` has one writer, bounded concurrent preparation and atomic publication of `meta.json`.
+`data/readers.py` has the async `Reader` and the source registry. `data/sources/` holds inline rows, captioned images and the cache source. `data/cache/reader.py` reads directory, LMDB and packed tar caches and `data/cache/writer.py` writes directories. `entries/preprocess.py` has one writer, bounded concurrent preparation and atomic publication of `meta.json`.
 
 | FC1 behavior | Proposed home | Work at the boundary |
 |---|---|---|
@@ -18,7 +18,7 @@ Use `Reader.map`, `for_each` and `asyncio.to_thread` for the [preprocessing pipe
 
 ## Generation and serving
 
-`inference.py` generates PNGs from raw or prepared inputs and shares `ImageGeneration` with `training/validation.py`. Split it when adding scoring and [reports](../../data/formats.md#inference-report).
+`inference/batch.py` generates PNGs from raw or prepared inputs and shares `BatchGeneration` with `training/validation.py`. `inference/generation.py` turns one request into a decoded row and `inference/report.py` writes the previews. Extend them when adding scoring and [reports](../../data/formats.md#inference-report).
 
 | Proposed home | Responsibility |
 |---|---|
@@ -36,7 +36,7 @@ Changing a sampler uses a fresh configuration per request. Loading a checkpoint 
 |---|---|
 | The CLI accepts patches and plugins, runs `flow-control fc2` under torchrun and emits a runtime schema. | Keep command parsing in `flow_control/scripts/`. An optional `fc2_launch.py` can choose process counts, apply environment settings and start torchrun before importing torch. Keep offline preprocessing a separate entry. |
 | `models/parallelize.py` creates and verifies a DCP seed for a fixed mesh. | For multi-node use, supply storage visible to every mesh member. A node-local seed needs explicit staging on each node. Put offline export, conversion and fusion commands in `tools/{export,lora}.py`. Delegate weight naming and conversion to `models/export/lora.py`. |
-| `training/checkpoint.py` saves a single learnable actor and progress to `.pt` or two alternating DCP slots. | Keep timing and resume policy here. Split publication and storage into `checkpoints/{manifest,dcp,single}.py` if adding historical snapshots, retention or multiple actors. Store only progress the entry can reconstruct. |
+| `training/checkpoint.py` saves a single learnable actor and progress to `.pt` or two alternating DCP slots through `checkpoints/{manifest,dcp,single}.py`. | Keep timing and resume policy in `training/checkpoint.py`. Add historical snapshots, retention or multiple actors to the storage modules. Store only progress the entry can reconstruct. |
 | Rank logs and training loss | Add `observability/run.py` for run and attempt identities, `events.py` for metrics and artifacts, `collector.py` for TCP ingestion and JSONL append, `profile.py` for per-rank traces. Keep [reports and dashboards](../../training/outputs.md) optional consumers. |
 
 Entry exchanges pair in call order through the [runtime](../runtime.md) hub. DCP uploads have their own Gloo group. Model collectives use the actor mesh. Send telemetry independently of those sequences. A single collector can aggregate events by run, attempt, rank and step without blocking training on a logging collective.

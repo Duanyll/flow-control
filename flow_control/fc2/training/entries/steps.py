@@ -2,7 +2,6 @@
 
 import asyncio
 import math
-import random
 from collections import deque
 from collections.abc import AsyncIterator, Mapping
 from itertools import islice
@@ -10,8 +9,12 @@ from typing import Literal, Self
 
 from pydantic import PositiveInt, model_validator
 
-from flow_control.fc2.data import Reader, Source
+from flow_control.fc2.data import Plan, Reader, Source
+from flow_control.fc2.data.plans.auto import AutoPlan
+from flow_control.fc2.observability import events
+from flow_control.fc2.observability.run import Run, observed
 from flow_control.fc2.processors import Processor
+from flow_control.fc2.rollouts import rollout_seed
 from flow_control.fc2.runtime import Actor, Entry, current, entry_registry
 from flow_control.utils.logging import get_logger
 
@@ -36,10 +39,12 @@ class Steps(Entry):
     batch: PositiveInt
     micro_batch: PositiveInt = 1
     seed: int = 0
-    shuffle: bool = True
+    plan: Plan = AutoPlan()
+    """The order of each epoch. Consecutive rows of a batch go to different ranks."""
     concurrency: PositiveInt = 4
     checkpoint: Checkpoint | None = None
     validation: Validation | None = None
+    run: Run | None = None
 
     @model_validator(mode="after")
     def check_processor(self) -> Self:
@@ -54,12 +59,6 @@ class Steps(Entry):
             raise ValueError(
                 f"SFT requires 'learn' on actor {self.dynamics.dit.name!r}"
             )
-
-    def order(self, size: int, epoch: int) -> list[int]:
-        indices = list(range(size))
-        if self.shuffle:
-            random.Random(self.seed + epoch).shuffle(indices)
-        return indices
 
     async def _rows(
         self, tasks: asyncio.TaskGroup, data: Reader, indices: list[int]
@@ -85,14 +84,17 @@ class Steps(Entry):
                 yield Microbatch(batch)
 
     async def _batches(
-        self, size: int, step: int
+        self, data: Reader, step: int
     ) -> AsyncIterator[tuple[int, list[int], bool]]:
-        # Epoch permutations are reproducible, so interrupted prefetch never
-        # skips or duplicates a training row.
+        # Epoch orders are reproducible, so interrupted prefetch never skips
+        # or duplicates a training row.
+        size = len(data)
         per_epoch = (size + self.batch - 1) // self.batch
         while step < self.steps:
             epoch, offset = divmod(step, per_epoch)
-            order = await asyncio.to_thread(self.order, size, epoch)
+            order = await asyncio.to_thread(
+                self.plan.order, data, seed=self.seed, epoch=epoch
+            )
             for start in range(offset * self.batch, size, self.batch):
                 end = start + self.batch
                 yield epoch, order[start:end], end >= size
@@ -100,6 +102,7 @@ class Steps(Entry):
                 if step == self.steps:
                     break
 
+    @observed
     async def main(self) -> float | None:
         model = self.dynamics.dit.get()
         model.check_training_mesh()
@@ -112,7 +115,10 @@ class Steps(Entry):
             if len(data) == 0:
                 raise ValueError("Training requires at least one row")
             plan = dict(
-                size=len(data), batch=self.batch, shuffle=self.shuffle, seed=self.seed
+                size=len(data),
+                batch=self.batch,
+                plan=rollout_seed(0, self.plan.model_dump_json()),
+                seed=self.seed,
             )
             step = 0
             if self.checkpoint and self.checkpoint.resume:
@@ -127,7 +133,8 @@ class Steps(Entry):
         if self.validation is not None:
             await self.validation.run(step, self._shared(data), start=True)
         async with saves(self.checkpoint, model, plan, self.steps) as save:
-            async for epoch, indices, end_epoch in self._batches(len(data), step):
+            async for epoch, indices, end_epoch in self._batches(data, step):
+                await events.step(step)
                 async with asyncio.TaskGroup() as tasks:
                     rows = self._rows(tasks, data, indices)
                     # FSDP averages across ranks. Use the true global count,

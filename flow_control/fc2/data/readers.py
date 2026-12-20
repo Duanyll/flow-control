@@ -2,135 +2,111 @@
 
 import asyncio
 from abc import ABC, abstractmethod
-from base64 import urlsafe_b64encode
-from collections.abc import AsyncGenerator, Callable, Coroutine
+from collections.abc import AsyncGenerator, Callable, Coroutine, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Literal
+from typing import Annotated, Any
 
-import torch
-from PIL import Image
-from pydantic import Field, JsonValue, SerializeAsAny
+from pydantic import PositiveInt, SerializeAsAny
 
 from flow_control.fc2.runtime import Config, Row
 from flow_control.utils.registry import Registry, RegistryUnion
-from flow_control.utils.tensor import pil_to_tensor
 
-from .cache import KEY_PATTERN, open_cache
+from .attachments import decode, pending
+from .cache.index import IndexEntry
 
 
 @dataclass(frozen=True, slots=True)
 class Reader:
+    """A sized view with async indexed access. Rows are read on demand."""
+
     size: int
     get: Callable[[int], Coroutine[Any, Any, Row]]
+    index: Sequence[IndexEntry] | None = None
+    """What a plan may know about each row without reading it: key, cost,
+    shape signature, image size and location. None when only reading a row
+    tells, as for a raw source."""
 
     def __len__(self) -> int:
         return self.size
 
     def map(self, prepare: Callable[[Row], Coroutine[Any, Any, Row]]) -> "Reader":
+        """The same rows through `prepare`. Planning metadata describes the
+        stored row and stays."""
+
         async def get(index: int) -> Row:
             return await prepare(await self.get(index))
 
-        return Reader(self.size, get)
+        return Reader(self.size, get, self.index)
+
+    def take(self, limit: int | None) -> "Reader":
+        """The first `limit` rows."""
+        if limit is None or limit >= self.size:
+            return self
+        index = None if self.index is None else self.index[:limit]
+        return Reader(limit, self.get, index)
 
 
 class BaseSource(Config, ABC):
-    """A prepared source already supplies model inputs, e.g. an offline cache."""
+    """A member implements `read`. Consumers call `open`."""
 
-    prepared: ClassVar[bool] = False
+    limit: PositiveInt | None = None
+    """Use only the first rows."""
+    attachment_dir: Path = Path(".")
+    """Relative attachment paths of raw rows resolve here."""
+
+    @property
+    def prepared(self) -> bool:
+        """A prepared source already supplies model inputs, as an offline cache does."""
+        return False
 
     @abstractmethod
-    def open(self) -> AbstractAsyncContextManager[Reader]: ...
+    def read(self) -> AbstractAsyncContextManager[Reader]:
+        """Every row as stored, with a stable `key`."""
+
+    @asynccontextmanager
+    async def open(self) -> AsyncGenerator[Reader]:
+        """Rows ready for a task: attachments of raw rows decoded, `limit` applied."""
+        async with self.read() as reader:
+            if not self.prepared:
+                reader = reader.map(self._decode)
+            yield reader.take(self.limit)
+
+    async def _decode(self, row: Row) -> Row:
+        if not pending(row):
+            return row
+        return await asyncio.to_thread(decode, row, self.attachment_dir)
 
 
 source_registry = Registry("fc2.source", base=BaseSource)
 Source = SerializeAsAny[Annotated[BaseSource, RegistryUnion(source_registry, "type")]]
 
 
-@source_registry.register("inline")
-class InlineSource(BaseSource):
-    """JSON rows, keyed by position unless the caller supplies a stable key."""
+if __name__ == "__main__":
+    from rich import print
 
-    type: Literal["inline"] = "inline"
-    rows: tuple[dict[str, JsonValue], ...] = Field(min_length=1)
+    from flow_control.fc2.data import readers as package
 
-    @asynccontextmanager
-    async def open(self) -> AsyncGenerator[Reader]:
-        async def get(index: int) -> Row:
-            return Row({"key": str(index), **self.rows[index]})
+    class _Squares(package.BaseSource):
+        @asynccontextmanager
+        async def read(self) -> AsyncGenerator[Reader]:
+            async def get(index: int) -> Row:
+                return Row(key=str(index), value=index * index, image_size="[8, 8]")
 
-        yield Reader(len(self.rows), get)
+            index = [IndexEntry(str(i), 10 - i, "", None, str(i)) for i in range(5)]
+            yield Reader(5, get, index)
 
+    async def check() -> None:
+        async def double(row: Row) -> Row:
+            return row | {"value": 2 * row["value"]}
 
-def _image_key(name: str) -> str:
-    # Every unescaped filename has an extension. Base64url contains no dot.
-    key = (
-        name
-        if KEY_PATTERN.fullmatch(name)
-        else urlsafe_b64encode(name.encode()).decode().rstrip("=")
-    )
-    if len(key) > 252:  # directory caches append ".pt" to the filename
-        raise ValueError(
-            f"Shorten image filename {name!r}: cache key exceeds 252 bytes"
-        )
-    return key
+        async with _Squares(limit=3).open() as reader:
+            rows = reader.map(double)
+            assert len(rows) == 3 and rows.index is not None
+            assert [entry.cost for entry in rows.index] == [10, 9, 8]
+            row = await rows.get(2)
+            assert row["value"] == 8 and row["image_size"] == (8, 8)
 
-
-@source_registry.register("plain_directory")
-class PlainDirectorySource(BaseSource):
-    """An image and a same-stem caption file, keyed by image filename."""
-
-    type: Literal["plain_directory"] = "plain_directory"
-    path: Path
-    is_rgba: bool | None = None
-
-    def _files(self) -> list[tuple[str, Path]]:
-        # Match the key order published by the cache writer.
-        return sorted(
-            (_image_key(path.name), path)
-            for path in self.path.iterdir()
-            if path.suffix.lower() in {".jpg", ".jpeg", ".png"} and path.is_file()
-        )
-
-    def _read(self, key: str, path: Path) -> Row:
-        with Image.open(path) as image:
-            pixels = (
-                image
-                if self.is_rgba is None
-                else image.convert("RGBA" if self.is_rgba else "RGB")
-            )
-            clean = pil_to_tensor(pixels).to(torch.bfloat16)
-        caption = path.with_suffix(".txt")
-        prompt = (
-            caption.read_text(encoding="utf-8").strip() if caption.is_file() else None
-        )
-        return Row(key=key, clean_image=clean, prompt=prompt)
-
-    @asynccontextmanager
-    async def open(self) -> AsyncGenerator[Reader]:
-        files = await asyncio.to_thread(self._files)
-
-        async def get(index: int) -> Row:
-            return await asyncio.to_thread(self._read, *files[index])
-
-        yield Reader(len(files), get)
-
-
-@source_registry.register("cache")
-class CacheSource(BaseSource):
-    type: Literal["cache"] = "cache"
-    path: Path
-    prepared = True
-
-    @asynccontextmanager
-    async def open(self) -> AsyncGenerator[Reader]:
-        store = await asyncio.to_thread(open_cache, self.path)
-
-        async def get(index: int) -> Row:
-            return Row(await asyncio.to_thread(store.get, index))
-
-        try:
-            yield Reader(len(store), get)
-        finally:
-            await asyncio.to_thread(store.close)
+    asyncio.run(check())
+    print("[green]limit, attachment decoding and index survive map[/green]")

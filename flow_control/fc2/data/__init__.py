@@ -1,23 +1,25 @@
-"""Asynchronous row sources and offline materialization."""
+"""Data contracts. Sources and plans register from the modules in `BUILTINS`."""
 
-from .preprocess import Preprocess
-from .readers import (
-    BaseSource,
-    CacheSource,
-    InlineSource,
-    PlainDirectorySource,
-    Reader,
-    Source,
-    source_registry,
+from .plans.base import BasePlan, Plan, plan_registry
+from .readers import BaseSource, Reader, Source, source_registry
+
+BUILTINS = (
+    "sources.inline",
+    "sources.plain_directory",
+    "sources.cache",
+    "plans.plain",
+    "plans.auto",
 )
+"""Implementation modules relative to this package, loaded by `register_builtins()`.
+A source or plan that wraps others comes after them."""
 
 __all__ = [
+    "BUILTINS",
+    "BasePlan",
     "BaseSource",
-    "CacheSource",
-    "InlineSource",
-    "PlainDirectorySource",
-    "Preprocess",
+    "Plan",
     "Reader",
     "Source",
+    "plan_registry",
     "source_registry",
 ]

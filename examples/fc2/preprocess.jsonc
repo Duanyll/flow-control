@@ -12,9 +12,6 @@
       "task": "t2i",
       "preset": {"type": "flux1", "preferred_resolutions": [[256, 256]]}
     },
-    "output": {
-      "type": "cache",
-      "path": "runs/fc2/cache"
-    }
+    "output": {"path": "runs/fc2/cache"}
   }
 }
