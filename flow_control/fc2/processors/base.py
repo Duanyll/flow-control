@@ -97,8 +97,13 @@ class BasePreset(Config, ABC):
         return (size[0] // self.stride) * (size[1] // self.stride)
 
     def cost(self, row: Row) -> int:
-        """Tokens of one forward: the plan's sort key. A family whose text is
-        not `prompt_embeds` overrides this."""
+        """Tokens of one forward: the plan's sort key.
+
+        The preset counts one image of `image_size` plus its own text
+        representation. Tasks add what they append to the sequence: reference
+        images, layers, tiles. A family whose text is not `prompt_embeds`
+        overrides this and still counts only its text and that one image.
+        """
         return self.tokens(row["image_size"]) + row["prompt_embeds"].shape[1]
 
     def noise(self, size: tuple[int, int], seed: int, frames: int = 1) -> Tensor:
