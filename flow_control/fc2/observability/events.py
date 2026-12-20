@@ -24,6 +24,10 @@ class RunContext:
 
     run_id: str
     directory: Path
+    """`runs_root/experiment_name/run_id`."""
+    experiment_name: str
+    attempt_id: str
+    """This launch of the run, one of several when a later launch resumes it."""
 
 
 class Sink:

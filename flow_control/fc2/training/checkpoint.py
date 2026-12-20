@@ -19,13 +19,11 @@ from pydantic import NonNegativeFloat, NonNegativeInt
 from flow_control.fc2.checkpoints import dcp, single
 from flow_control.fc2.checkpoints.manifest import Tier, check_plan
 from flow_control.fc2.models import LearnableMixin
-from flow_control.fc2.observability.run import current_run
+from flow_control.fc2.observability.run import AUTO, current_run
 from flow_control.fc2.runtime import Config, current
 from flow_control.utils.logging import get_logger
 
 logger = get_logger(__name__)
-
-AUTO = "$auto"
 
 
 class Checkpoint(Config):
