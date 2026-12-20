@@ -1,5 +1,6 @@
 """Build one full seed, then materialize only this rank's FSDP2 shards."""
 
+import json
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -47,17 +48,33 @@ def shard(
     path: Path,
     signature: str,
 ) -> None:
-    """Shard repeated blocks inside out, then restore the strict DTensor template."""
+    """Shard repeated blocks inside out, then restore the strict DTensor template.
+
+    `signature` is the JSON object the seed was declared with. A seed built
+    from another one is rejected before its weights are read: DCP itself only
+    reports the keys a stale seed lacks.
+    """
+    stamp = {"signature": ""}
+    dcp.load(stamp, checkpoint_id=path, process_group=group)
+    if stamp["signature"] != signature:
+        built, declared = json.loads(stamp["signature"] or "{}"), json.loads(signature)
+        changed = sorted(
+            key
+            for key in built.keys() | declared.keys()
+            if built.get(key) != declared.get(key)
+        )
+        raise ValueError(
+            f"Seed {path} does not match this actor's declaration: {changed} changed "
+            "since it was built. Point seed_checkpoint at a fresh path."
+        )
     for block in blocks:
         fully_shard(block, mesh=mesh)
     for copy in model.get_submodule("variants").children():
         fully_shard(copy, mesh=mesh)
     fully_shard(model, mesh=mesh)
     model.to_empty(device=device)
-    state = {"model": model.state_dict(), "signature": ""}
+    state = {"model": model.state_dict()}
     dcp.load(state, checkpoint_id=path, process_group=group)
-    if state["signature"] != signature:
-        raise ValueError(f"Seed {path} does not match this model and its variants")
     model.load_state_dict(state["model"], strict=True)
     if any(model.get_submodule("variants").children()):
         # An independent copy can be the first branch called. FSDP2 otherwise

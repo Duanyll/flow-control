@@ -4,21 +4,36 @@ from __future__ import annotations
 
 import json
 from abc import abstractmethod
+from collections.abc import Iterator
 from itertools import groupby
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Self
 
 import torch
-from pydantic import PositiveInt
+from pydantic import PositiveInt, field_validator, model_validator
 from torch import Tensor, nn
+from torch.distributed.device_mesh import DeviceMesh
 
 from flow_control.fc2.runtime import Row, op
+from flow_control.utils.logging import get_logger, warn_once
+from flow_control.utils.types import TorchDType
 from flow_control.utils.upcasting import cast_trainable_parameters
 
-from .blocks.checkpoint import CheckpointingPolicy, checkpoint_blocks, find_blocks
-from .learning import LearnableMixin
+from .blocks.checkpoint import (
+    SDPA_BACKENDS,
+    CheckpointingPolicy,
+    checkpoint_blocks,
+    find_blocks,
+    sdpa_ops,
+)
+from .blocks.compile import TorchCompileConfig, check_dynamic_dims, compile_blocks
+from .blocks.storage import store_frozen_weights
+from .learning import LearnableMixin, Learning
 from .loader import ModelLoader
 from .parallelize import ensure_seed, shard
+from .variants import EmaVariant
+
+logger = get_logger(__name__)
 
 
 class Trajectory:
@@ -41,7 +56,14 @@ class DiT(LearnableMixin):
     loader: ModelLoader
     seed_checkpoint: Path | None = None
     micro_batch_size: PositiveInt = 1
+    storage_dtype: TorchDType | None = None
+    """Keep the frozen linear and convolution weights in this dtype, for
+    example `float8_e4m3fn`, and upcast each layer to `loader.dtype` for its
+    forward."""
+    attention_backend: str | None = None
+    """A diffusers `AttentionBackendName`. None keeps the model's, `native` SDPA."""
     gradient_checkpointing: CheckpointingPolicy = "block"
+    torch_compile: TorchCompileConfig | None = None
     use_cache: bool = True
     """Let a family reuse no-grad intermediates between the steps of a trajectory."""
 
@@ -52,7 +74,55 @@ class DiT(LearnableMixin):
     `_no_split_modules` or `_repeated_blocks`."""
     dynamic_dims: ClassVar[dict[str, dict[str, int]]] = {}
     """Block class to {forward argument: sequence dimension} that varies between
-    calls. Read when blocks are compiled."""
+    calls and stays symbolic under `torch_compile`. A tuple argument is marked
+    element by element. List an argument of constant shape too when it is a
+    slice of a tensor that varies: its stride varies, and Dynamo guards on it."""
+    runtime_fields: ClassVar[frozenset[str]] = frozenset(
+        {
+            "seed_checkpoint",
+            "micro_batch_size",
+            "attention_backend",
+            "gradient_checkpointing",
+            "torch_compile",
+            "use_cache",
+        }
+    )
+    """Fields that leave the built weights and their layout alone. Every other
+    field is part of the seed's signature. A family adds its own, such as a
+    sampling constant, with `DenseDiT.runtime_fields | {...}`."""
+
+    @field_validator("attention_backend")
+    @classmethod
+    def _no_flash_attn(cls, backend: str | None) -> str | None:
+        if backend in ("flash", "flash_varlen"):
+            raise ValueError(
+                f"attention_backend {backend!r} needs the flash_attn package, which "
+                "is not installed and may not be added. Leave it unset for PyTorch's "
+                "scaled_dot_product_attention, whose CUDA kernel is FlashAttention-2."
+            )
+        return backend
+
+    @model_validator(mode="after")
+    def _check_compile(self) -> Self:
+        compile = self.torch_compile
+        if compile is None:
+            return self
+        if self.storage_dtype is not None:
+            raise ValueError(
+                "torch_compile cannot trace layerwise upcasting (storage_dtype). Its "
+                "hooks swap each layer's parameters inside the compiled block."
+            )
+        if (
+            not compile.fullgraph
+            and self.learn is not None
+            and self.gradient_checkpointing != "none"
+        ):
+            raise ValueError(
+                'torch_compile.fullgraph: false needs gradient_checkpointing: "none". '
+                "A block that falls back to eager would recompute under the variant "
+                "of the backward."
+            )
+        return self
 
     def blocks(self, model: nn.Module) -> list[nn.Module]:
         names = (
@@ -69,9 +139,29 @@ class DiT(LearnableMixin):
     def checkpoint_model(self, model: nn.Module) -> None:
         """Make backward recompute activations. Runs once every copy of the
         model exists. Each block recomputes under the variant its forward ran
-        with, whichever variant backward runs under. A family whose blocks
-        cannot be wrapped one at a time overrides this."""
-        checkpoint_blocks(self.blocks(model), self.pinned_checkpoint())
+        with, whichever variant backward runs under: an eager block pins it,
+        a compiled block has it in its graph. A family whose blocks cannot be
+        wrapped one at a time overrides this."""
+        selective = self.gradient_checkpointing == "selective"
+        if selective and self.attention_backend not in SDPA_BACKENDS:
+            warn_once(
+                logger,
+                f'gradient_checkpointing "selective" keeps nothing for '
+                f"attention_backend {self.attention_backend!r}: its kernel is not "
+                "one of the SDPA operators, so each block is recomputed whole.",
+            )
+        checkpoint_blocks(
+            self.blocks(model),
+            self.pinned_checkpoint() if self.torch_compile is None else None,
+            sdpa_ops() if selective else None,
+        )
+
+    def compile_model(self, model: nn.Module) -> None:
+        """Compile what runs each block, its checkpoint included. Runs after
+        `checkpoint_model` and before the model is sharded. A family whose
+        blocks cannot be compiled one at a time overrides this."""
+        assert self.torch_compile is not None
+        compile_blocks(self.blocks(model), self.torch_compile, self.dynamic_dims)
 
     def _build(self, meta: bool = False) -> nn.Module:
         model = self.build_model(self.loader, meta).requires_grad_(self.trainable)
@@ -82,15 +172,64 @@ class DiT(LearnableMixin):
             self.install_variants(model, meta)
         if self.learn and self.learn.trainable_dtype is not None:
             cast_trainable_parameters(model, self.learn.trainable_dtype)
+        storage, compute = self.storage_dtype, self.loader.dtype
+        if storage is not None and storage != compute:
+            copies = self.weights.full.items()
+            fp32 = [copy for name, copy in copies if self._fp32_copy(name)]
+            store_frozen_weights(model, storage, compute, keep=fp32)
+        if self.attention_backend is not None:
+            select = getattr(model, "set_attention_backend", None)
+            if select is None:
+                raise ValueError(
+                    "attention_backend needs diffusers' attention dispatch. "
+                    f"{type(model).__name__} has no set_attention_backend."
+                )
+            select(self.attention_backend)
+        if self.dynamic_dims:
+            check_dynamic_dims(self.blocks(model), self.dynamic_dims)
         if self.learn and self.gradient_checkpointing != "none":
             self.checkpoint_model(model)
+        if self.torch_compile is not None:
+            self.compile_model(model)
         return model
+
+    def _fp32_copy(self, name: str) -> bool:
+        """An EMA variant that owns a full module accumulates in fp32."""
+        return name in self.weights.full and isinstance(self.variants[name], EmaVariant)
+
+    def seed_config(self) -> dict[str, Any]:
+        """What the seed was built from: the declaration without `runtime_fields`.
+
+        Of `learn` only the fields that reach the weights count, and an actor
+        without `learn` builds what the default `Learning` builds.
+        """
+        learn = self.learn or Learning()
+        return self.model_dump(mode="json", exclude={*self.runtime_fields, "learn"}) | {
+            "learn": learn.model_dump(mode="json", include={"seed", "trainable_dtype"})
+        }
+
+    def cost_test(self) -> Iterator[Row]:
+        """Synthetic training rows of growing `cost`, for the memory probe that
+        sizes a cost budget. Read dimensions from the model's config."""
+        raise NotImplementedError(
+            f"{type(self).__name__} defines no cost_test rows for the memory probe"
+        )
 
     def load(self) -> None:
         mesh = self.mesh
         if mesh is None:
             self._build()
-            return
+        else:
+            self._load_shards(mesh)
+        logger.info(
+            f"Loaded {self.name!r}: gradient checkpointing "
+            f"{self.gradient_checkpointing if self.learn else 'none'!r}, "
+            f"compile {self.torch_compile}, "
+            f"attention {self.attention_backend or 'default'}, "
+            f"storage {self.storage_dtype or self.loader.dtype}."
+        )
+
+    def _load_shards(self, mesh: DeviceMesh) -> None:
         path = self.seed_checkpoint
         if path is None:
             raise ValueError(f"Sharded actor {self.name!r} requires seed_checkpoint")
@@ -100,7 +239,7 @@ class DiT(LearnableMixin):
         assert group is not None
         # DCP loads into a caller-provided key set. Keep the entire declaration
         # as one value so a removed slot is detected too.
-        signature = json.dumps(self.variant_config(), sort_keys=True)
+        signature = json.dumps(self.seed_config(), sort_keys=True)
         ensure_seed(path, signature, self._build, group)
         self._weights = None
         model = self._build(meta=True)
@@ -207,13 +346,23 @@ class DenseDiT(DiT):
         sharded = self.shard_group is not None
         count = max(self.shard_gather(len(groups)))
         outputs = []
-        dtype = next(self.selected_model.parameters()).dtype
+        # An EMA of a full module accumulates in fp32 and computes like its
+        # source. Stored weights are upcast to the loader's dtype layer by layer.
+        fp32_copy = self._fp32_copy(self.active_variant)
+        if fp32_copy or self.storage_dtype is not None:
+            dtype = self.loader.dtype
+        else:
+            dtype = next(self.selected_model.parameters()).dtype
+        autocast = torch.autocast(
+            self.device.type, dtype, enabled=fp32_copy and dtype != torch.float32
+        )
         for i in range(count):
             batch = groups[i] if i < len(groups) else [self._padding()]
             x = collate(batch, "noisy_latents", dtype)
             if self._tail is not None and torch.is_grad_enabled():
                 x = x + self._tail.to(dtype)
-            y = self._predict(batch, x, sigmas(batch, x.device)).float()
+            with autocast:
+                y = self._predict(batch, x, sigmas(batch, x.device)).float()
             if sharded and torch.is_grad_enabled():
                 # Keep every rank's backward in reverse launch order. An empty
                 # sum is zero even if the padding output would have been NaN.

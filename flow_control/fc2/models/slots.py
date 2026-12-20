@@ -77,7 +77,9 @@ class _FrozenProjection(torch.autograd.Function):
     def forward(
         ctx: Any, x: Tensor, down: Tensor, w: Tensor, up: Tensor, bias: Tensor | None
     ) -> Tensor:
-        ctx.save_for_backward(w, down, up)
+        # Detached, the saved weight keeps the storage this forward read.
+        # Layerwise upcasting puts the stored dtype back into `w` afterwards.
+        ctx.save_for_backward(w.detach(), down, up)
         return F.linear(torch.cat((x, down), -1), torch.cat((w, up), 1), bias)
 
     @staticmethod

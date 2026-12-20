@@ -19,6 +19,7 @@ from flow_control.fc2.models import (
 )
 from flow_control.fc2.models.arch.flux1.base import Flux1DiT
 from flow_control.fc2.models.arch.ideogram4 import Ideogram4DiT
+from flow_control.fc2.models.blocks.checkpoint import CheckpointingPolicy
 from flow_control.fc2.runtime import ActorName, Binding, Entry, Row, Runtime, switch
 from flow_control.fc2.samplers.predictions.cfg import CfgPrediction
 from flow_control.fc2.samplers.predictions.model import ModelPrediction
@@ -181,9 +182,14 @@ def test_flux_velocity_and_update_after_sleep(tmp_path: Path) -> None:
     """A FLUX.1 actor must keep Adam moments and parameter identity across uses."""
     write_tiny_flux(tmp_path)
 
-    def run(checkpointing: bool, dtype: torch.dtype = torch.float32) -> dict[str, Any]:
+    def run(
+        checkpointing: CheckpointingPolicy,
+        dtype: torch.dtype = torch.float32,
+        storage: torch.dtype | None = None,
+    ) -> dict[str, Any]:
         actor = Flux1DiT(
             loader=ModelLoader(pretrained_model_id=str(tmp_path), dtype=dtype),
+            storage_dtype=storage,
             variants={
                 "default": LoRAVariant(rank=2, alpha=1, extra_trainable=["x_embedder"]),
                 "other": LoRAVariant(rank=2, alpha=1),
@@ -192,7 +198,7 @@ def test_flux_velocity_and_update_after_sleep(tmp_path: Path) -> None:
                 "ref": AliasVariant(of="base"),
             },
             learn=Learning(lr_decay=0.8, trainable_dtype=torch.float32),
-            gradient_checkpointing="block" if checkpointing else "none",
+            gradient_checkpointing=checkpointing,
             micro_batch_size=3,
         )
         return Runtime(
@@ -207,9 +213,16 @@ def test_flux_velocity_and_update_after_sleep(tmp_path: Path) -> None:
             device="cpu",
         ).run()
 
-    torch.testing.assert_close(run(True), run(False), rtol=0, atol=0)
+    plain = run("none")
+    torch.testing.assert_close(run("block"), plain, rtol=0, atol=0)
+    # Kept attention outputs stand in for the recomputed ones bit for bit.
+    torch.testing.assert_close(run("selective"), plain, rtol=0, atol=0)
     # FP32 cloned layers and their EMA receive BF16 activations from the base.
-    run(True, torch.bfloat16)
+    run("block", torch.bfloat16)
+    # Layerwise upcasting puts a frozen weight back into fp8 before backward
+    # reads what the fused LoRA projection saved. Its hooks stay in place
+    # across the placement changes of the run.
+    run("selective", torch.bfloat16, torch.float8_e4m3fn)
 
     from diffusers import Ideogram4Transformer2DModel
 

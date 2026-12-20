@@ -36,6 +36,7 @@ class Flux1DiT(DenseDiT):
         pretrained_model_id="black-forest-labs/FLUX.1-dev", subfolder="transformer"
     )
     guidance: float = 3.5
+    runtime_fields: ClassVar[frozenset[str]] = DenseDiT.runtime_fields | {"guidance"}
     lora_target_modules: ClassVar[tuple[str, ...]] = _LORA_TARGETS
     condition_keys: ClassVar[frozenset[str]] = frozenset(
         {"prompt_embeds", "pooled_prompt_embeds", "txt_ids", "img_ids"}
