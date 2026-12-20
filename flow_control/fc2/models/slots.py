@@ -1,13 +1,15 @@
 """Per-layer LoRA updates and whole-module replacements sharing a selector."""
 
 import copy
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
-from typing import Any, Literal
+from pathlib import Path
+from typing import Any, Literal, cast
 
 import torch
 from pydantic import PositiveInt
 from safetensors import safe_open
+from safetensors.torch import save_file
 from torch import Tensor, nn
 from torch.nn import functional as F
 
@@ -37,6 +39,20 @@ class LoRAVariant(Config):
     @property
     def scaling(self) -> float:
         return 1.0 if self.alpha is None else self.alpha / self.rank
+
+    def metadata(self) -> dict[str, str]:
+        """The shape a native file records, as FC1 wrote it."""
+        return {"rank": str(self.rank), "alpha": str(self.scaling * self.rank)}
+
+    def save(self, slots: Mapping[str, nn.Module], path: Path) -> None:
+        """Write the native file `load` reads: each slot's `A.weight`,
+        `B.weight` and `B.bias` under the path of the layer it extends."""
+        tensors = {
+            f"{layer}.{key}": value.detach().cpu().contiguous()
+            for layer, slot in slots.items()
+            for key, value in slot.state_dict().items()
+        }
+        save_file(tensors, path, metadata=self.metadata())
 
     def load(self, slots: dict[str, "LoRASlot"]) -> None:
         """Native safetensors use the layer path without a variant name."""
@@ -245,3 +261,21 @@ class SlotTargets:
         if not meta:
             config.load(slots)
         return holders
+
+
+def lora_slots(model: nn.Module, name: str) -> dict[str, LoRASlot]:
+    """`name`'s LoRA slots by the path of the layer each extends."""
+    return {
+        path: cast(LoRASlot, module.lora[name])
+        for path, module in model.named_modules()
+        if isinstance(module, LoRALinear) and name in module.lora
+    }
+
+
+def cloned_modules(model: nn.Module, name: str) -> list[str]:
+    """Paths of the modules `name` replaces with a whole copy."""
+    return [
+        path
+        for path, module in model.named_modules()
+        if isinstance(module, ClonedModule) and name in module.clones
+    ]

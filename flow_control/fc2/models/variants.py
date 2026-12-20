@@ -189,6 +189,20 @@ class VariantsMixin(Actor):
             name = self.resolve(variant.of)
         return name
 
+    def lora_source(self, name: str) -> tuple[str, LoRAVariant]:
+        """The LoRA whose declaration shapes the slots of `name`: `name` itself,
+        or the source of an EMA of a LoRA, which keeps slots of its own."""
+        source = self.resolve(name)
+        variant = self.variants.get(source)
+        while isinstance(variant, EmaVariant):
+            source = self.resolve(variant.of)
+            variant = self.variants.get(source)
+        if not isinstance(variant, LoRAVariant):
+            raise ValueError(
+                f"Variant {name!r} is not realized by LoRA slots; a LoRA file cannot represent it."
+            )
+        return source, variant
+
     @property
     def active_variant(self) -> str:
         return self._active.get()
