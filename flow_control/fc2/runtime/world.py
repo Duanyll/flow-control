@@ -35,8 +35,6 @@ class Mesh(Config):
 def _new_group(
     ranks: Ranks, name: str, backend: str = "gloo"
 ) -> dist.ProcessGroup | None:
-    # CPU entry ranks shift device indices relative to global rank. NCCL
-    # must bind to the assigned GPU before its first collective.
     device = (
         torch.device("cuda", torch.cuda.current_device())
         if backend == "nccl" and dist.get_rank() in ranks
@@ -60,18 +58,23 @@ class Group:
         self.size = len(ranks)
         self.rank = ranks.index(rank) if rank in ranks else -1
 
-    async def gather(self, tag: str, value: Any = None) -> list[Any]:
-        """One value per entry, in rank order. Every entry makes the same call."""
+    async def _exchange(
+        self, tag: str | tuple[str, str], value: Any = None
+    ) -> list[Any]:
         return await current().control.gather("entries", self.ranks, tag, value)
 
+    async def gather(self, tag: str, value: Any = None) -> list[Any]:
+        """One value per entry, in rank order. Every entry makes the same call."""
+        return await self._exchange(("gather", tag), value)
+
     async def barrier(self) -> None:
-        await self.gather("barrier")
+        await self._exchange("barrier")
 
     async def broadcast(self, flag: bool) -> bool:
-        return (await self.gather("broadcast", flag))[0]
+        return (await self._exchange("broadcast", flag))[0]
 
     async def mean(self, value: float) -> float:
-        return sum(await self.gather("mean", value)) / self.size
+        return sum(await self._exchange("mean", value)) / self.size
 
 
 @dataclass
@@ -88,7 +91,6 @@ class Topology:
         if len(self.ranks) == 1:
             return
         self.io = _new_group(self.ranks, "fc2.mesh")
-        backend = "nccl" if world.is_cuda(self.ranks[0]) else "gloo"
 
         # All ranks create groups in exactly the same order, including nonmembers.
         def axis(groups: tuple[Ranks, ...], name: str) -> dist.ProcessGroup | None:
@@ -97,7 +99,7 @@ class Topology:
                 if ranks == world.ranks:
                     selected = dist.group.WORLD
                 else:
-                    group = _new_group(ranks, name, backend)
+                    group = _new_group(ranks, name, world.backend)
                     if group is not None:
                         selected = group
             return selected
@@ -123,17 +125,13 @@ class World:
     def __init__(
         self,
         kind: str,
-        cpu_ranks: Ranks,
         entry_ranks: Ranks | None,
         meshes: dict[str, Mesh],
     ):
         self.ranks = tuple(range(int(os.environ.get("WORLD_SIZE", "1"))))
         self.size = len(self.ranks)
         self.rank = int(os.environ.get("RANK", "0"))
-        self.cpu_ranks = cpu_ranks
-        self.cuda = kind == "cuda"
-        if not set(cpu_ranks).issubset(self.ranks):
-            raise ValueError(f"Invalid CPU ranks {cpu_ranks}")
+        self.backend = "nccl" if kind == "cuda" else "gloo"
         entries = self.ranks if entry_ranks is None else self.validate(entry_ranks)
         self.entries = Group(entries, self.rank)
         self.topology: dict[str, Topology] = {}
@@ -146,10 +144,9 @@ class World:
                 (ranks, spec.shard), Topology(ranks, tuple(batched(ranks, spec.shard)))
             )
         self._meshes = tuple(unique.values())
-        if self.is_cuda(self.rank):
-            start = self.rank - int(os.environ.get("LOCAL_RANK", "0"))
+        if kind == "cuda":
             index = (
-                sum(self.is_cuda(i) for i in range(start, self.rank))
+                int(os.environ["LOCAL_RANK"])
                 if self.size > 1
                 else torch.cuda.current_device()
             )
@@ -170,9 +167,6 @@ class World:
             )
         return ranks
 
-    def is_cuda(self, rank: int) -> bool:
-        return self.cuda and rank not in self.cpu_ranks
-
     def exchange(self, key: str, value: Any) -> list[Any]:
         """Publish one JSON value per rank through the launcher's store. Blocks."""
         self._store.set(f"{key}/{self.rank}", json.dumps(value))
@@ -183,21 +177,15 @@ class World:
             return
         store, rank, size = next(dist.rendezvous("env://"))
         self._store = dist.PrefixStore(f"fc2-{next(_runs)}", store)
-        # A CPU caller may have no CUDA visibility, even when workers use NCCL.
         kinds = self.exchange("device", self.device.type)
-        self.cuda = "cuda" in kinds
-        if any(self.is_cuda(i) != (kind == "cuda") for i, kind in enumerate(kinds)):
-            raise ValueError(f"Set cpu_ranks for every CPU-only process, got {kinds}")
-        for topology in self._meshes:
-            if len({kinds[i] for i in topology.ranks}) != 1:
-                raise ValueError(f"Mesh {topology.ranks} mixes CPU and CUDA ranks")
-        nccl = self.cuda and not self.cpu_ranks
+        if len(set(kinds)) != 1:
+            raise ValueError(f"All ranks must use the same device type, got {kinds}")
         dist.init_process_group(
-            "nccl" if nccl else "gloo",
+            self.backend,
             store=self._store,
             rank=rank,
             world_size=size,
-            device_id=self.device if nccl else None,
+            device_id=self.device if self.backend == "nccl" else None,
         )
         if self.entries.size < self.size:
             # Non-entry workers must join group creation before serving. Even a

@@ -1,6 +1,6 @@
 # FC2
 
-`flow_control.fc2` runs ordinary coroutine programs on one asyncio loop per process with a local CPU or CUDA device. The Pydantic `Runtime` owns named actors. Each actor owns resources that must survive a call, such as a model or optimizer.
+`flow_control.fc2` runs ordinary coroutine programs with one asyncio loop and one device thread per rank. Launch one rank per GPU, or run the whole job on CPU for tests. The Pydantic `Runtime` owns named actors. Each actor owns resources that must survive a call, such as a model or optimizer.
 
 See the [runtime](runtime.md) for actors, device methods, calls between ranks and their contracts, the [design decisions](decisions.md) for state ownership and recovery guarantees, and [rollout training](rollouts.md) for Bulk, Lookahead, NFT and GRPO.
 
@@ -140,13 +140,13 @@ The [sharded example](../../examples/fc2/sharded.jsonc) runs an entry on every r
 }
 ```
 
-### Give one CPU entry two GPU workers
+### Run one entry on two GPUs
 
 ```sh
-uv run torchrun --standalone --nproc-per-node=3 --module flow_control.scripts.cli fc2 examples/fc2/inference.jsonc
+uv run torchrun --standalone --nproc-per-node=2 --module flow_control.scripts.cli fc2 examples/fc2/inference.jsonc
 ```
 
-The [inference example](../../examples/fc2/inference.jsonc) puts both `cpu_ranks` and `entry_ranks` at `[0]`. Rank 0 runs the source, processor and image writer. Ranks 1 and 2 host the models on local GPUs 0 and 1. The CPU entry can run without a device queue. Each sampling request goes to one worker, where it runs a complete trajectory. Both GPUs participate in every sharded DiT op.
+The [inference example](../../examples/fc2/inference.jsonc) sets `entry_ranks` to `[0]`. Rank 0 runs the source, processor and image writer alongside T5 and CLIP. Rank 1 hosts the VAE. Both GPUs participate in every sharded DiT forward, even when rank 0 issues all sampling requests.
 
 [Runtime](runtime.md) defines entry ranks, meshes and placements, and how ranks stay in step.
 

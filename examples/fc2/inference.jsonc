@@ -1,18 +1,17 @@
 {
   "$schema": "../../schema/fc2.schema.json",
-  // One CPU client, two GPUs sharing the DiT. Launch three torchrun ranks.
-  "cpu_ranks": [0],
+  // Launch two torchrun ranks. Rank 0 runs the entry and owns one DiT shard.
   "entry_ranks": [0],
   "actors": {
     "t5": "t5", "clip": "clip", "vae": "flux1_vae",
     "policy": {"type": "flux1", "seed_checkpoint": "runs/fc2/inference-seed"}
   },
-  "meshes": {"policy": {"ranks": [1, 2], "shard": 2}},
+  "sharded": ["policy"],
   "initial": "render",
   "placements": {
     "render": {
-      "t5": {"ranks": [1]}, "clip": {"ranks": [1]},
-      "vae": {"ranks": [2]}, "policy": "sample"
+      "t5": {"ranks": [0]}, "clip": {"ranks": [0]},
+      "vae": {"ranks": [1]}, "policy": "sample"
     }
   },
   "entry": {

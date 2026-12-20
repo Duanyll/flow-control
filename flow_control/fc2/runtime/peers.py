@@ -6,7 +6,7 @@ import os
 import secrets
 import socket
 import struct
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from itertools import count
@@ -26,7 +26,7 @@ def _pack(x: Any, tensors: dict[str, torch.Tensor]) -> Any:
         key = str(len(tensors))
         tensors[key] = x
         return ["tensor", key]
-    if isinstance(x, (Row, dict)):
+    if isinstance(x, Mapping):
         if not all(isinstance(k, str) for k in x):
             raise TypeError("Messages between ranks require string keys in mappings")
         return [
@@ -74,6 +74,10 @@ async def _read(reader: asyncio.StreamReader) -> Any:
     header = json.loads(await reader.readexactly(h))
     tensors = await asyncio.to_thread(load, await reader.readexactly(b)) if b else {}
 
+    return _unpack(header, tensors)
+
+
+def _unpack(header: Any, tensors: dict[str, torch.Tensor]) -> Any:
     def unpack(x: Any) -> Any:
         if not isinstance(x, list):
             return x
@@ -87,6 +91,19 @@ async def _read(reader: asyncio.StreamReader) -> Any:
         return tuple(items) if kind == "tuple" else items
 
     return unpack(header)
+
+
+def encode_arguments(args: tuple, kwargs: dict) -> str:
+    """Compare a stable snapshot on the hub, including scalar and container types."""
+    tensors: dict[str, torch.Tensor] = {}
+    packed = _pack((args, kwargs), tensors)
+    if tensors:
+        raise TypeError("World operations take shared arguments without tensors")
+    return json.dumps(packed, sort_keys=True, allow_nan=False)
+
+
+def decode_arguments(payload: str) -> tuple[tuple, dict]:
+    return _unpack(json.loads(payload), {})
 
 
 async def settled(future: asyncio.Future[Any]) -> None:

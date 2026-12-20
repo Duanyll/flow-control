@@ -27,8 +27,15 @@ if TYPE_CHECKING:
     from .runtime import Runtime
 
 _current: ContextVar[Runtime] = ContextVar("fc2_runtime")
-# Set in a task that runs an exported coroutine on behalf of another rank.
+# A local RPC has the same permissions as one received over TCP.
 serving: ContextVar[bool] = ContextVar("fc2_serving", default=False)
+
+
+def require_entry(call: str) -> None:
+    if serving.get():
+        raise RuntimeError(
+            f"{call} belongs to the entry program. RPC handlers cannot make collective calls."
+        )
 
 
 def current() -> Runtime:
@@ -66,6 +73,11 @@ class Actor(Config, revalidate_instances="always"):
     @property
     def name(self) -> str:
         return self._name
+
+    @property
+    def use(self) -> str:
+        """The use applied by the current placement on this rank."""
+        return current().require(self)
 
     @property
     def device(self) -> torch.device:

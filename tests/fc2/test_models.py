@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+import pytest
 import torch
 
 from flow_control.fc2.models import (
@@ -116,6 +117,10 @@ class _FluxRun(Entry):
         # A second use of the same snapshot must start from its original moments.
         await actor.restore(checkpoint)
         await switch("sample")
+        with pytest.raises(RuntimeError, match="cannot train"):
+            await actor.velocity(rows[0], grad=True)
+        with pytest.raises(RuntimeError, match="cannot train"):
+            await actor.padding_loss()
         sample = Sampling(dit=self.policy, sampler=GridSampler(steps=1), variant="ema")
         sampled = await Sampling.model_validate_json(sample.model_dump_json())(rows[0])
         assert not sampled["latents"].requires_grad

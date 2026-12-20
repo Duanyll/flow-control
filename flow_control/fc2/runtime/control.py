@@ -8,11 +8,22 @@ from functools import partial
 from itertools import count
 from typing import Any
 
-from .actors import Actor, current, serving
+from torch import Tensor
+
+from .actors import Actor, current, require_entry
 from .peers import settled
+from .row import map_tensors
 from .world import Ranks
 
 type Key = tuple[str, str, Hashable]
+
+
+def _host_value(tensor: Tensor) -> Tensor:
+    if tensor.requires_grad or not tensor.is_cpu:
+        raise ValueError(
+            "Collective values must be CPU tensors without gradients. Use await host(t) first."
+        )
+    return tensor
 
 
 @dataclass
@@ -38,7 +49,7 @@ def _settle(batch: _Batch | None, launched: asyncio.Future[list[Any]]) -> None:
         batch.result.set_result(launched.result())
 
 
-type _Then = Callable[[list[Any]], None]
+type _Then = Callable[[], None]
 
 
 class Control:
@@ -95,27 +106,30 @@ class Control:
         call. Values must be on the host.
 
         Only an entry program makes these calls, and it cannot take one back.
-        A cancelled caller leaves once its round has formed and `then` has run.
+        Cancellation waits for the round, including the synchronous `then`.
+        Use `ordered` when the caller must wait for work enqueued by `then`.
         A `bounded` call that outlasts `collective_timeout_seconds` ends the job.
         """
-        if len(ranks) == 1 and audience is None:
-            if then is not None:
-                then([value])
-            return [value]
-        if serving.get():
-            raise RuntimeError(
-                f"A call that every rank makes ({tag!r} on {channel!r}) belongs to the "
-                "entry program. An exported coroutine serving another rank can be "
-                "cancelled before it joins."
-            )
+        require_entry(f"{tag!r} on {channel!r}")
         rt = current()
-        call = next(self._numbers)
-        future = self._loop.create_future()
-        self._waiting[call] = future, then
         me = rt.world.rank
-        rt.peers.post(
-            self._hub, "contribute", channel, ranks, audience, me, call, tag, value
-        )
+        try:
+            if value is not None:
+                value = map_tensors(value, _host_value)
+            if len(ranks) == 1 and audience is None:
+                if then is not None:
+                    then()
+                return [value]
+            call = next(self._numbers)
+            future = self._loop.create_future()
+            self._waiting[call] = future, then
+            rt.peers.post(
+                self._hub, "contribute", channel, ranks, audience, me, call, tag, value
+            )
+        except Exception as error:
+            # A local validation or encoding failure would skip this round on one rank.
+            rt.world.abort_distributed(error)
+            raise
         limit = rt.collective_timeout_seconds
         if bounded and limit is not None and not future.done():
             # Not an exception: a caller that caught it would have left the round.
@@ -129,6 +143,32 @@ class Control:
             return await asyncio.shield(future)
         except asyncio.CancelledError:
             await settled(future)  # the other ranks are waiting for this one
+            raise
+
+    async def ordered[T](
+        self,
+        channel: Hashable,
+        ranks: Ranks,
+        tag: Any,
+        start: Callable[[], asyncio.Future[T]],
+        *,
+        audience: Ranks | None = None,
+    ) -> T:
+        """Enqueue at the round's position and finish before releasing the caller."""
+        launched: list[asyncio.Future[T]] = []
+        try:
+            await self.gather(
+                channel,
+                ranks,
+                tag,
+                then=lambda: launched.append(start()),
+                audience=audience,
+            )
+            return await asyncio.shield(launched[0])
+        except asyncio.CancelledError:
+            # Even cancellation during gather waits for the launch or a tag mismatch.
+            if launched:
+                await settled(launched[0])
             raise
 
     def gather_sync(
@@ -173,7 +213,7 @@ class Control:
     ) -> None:
         future, then = self._waiting.pop(call, (None, None))
         if ok and then is not None:
-            then(values)
+            then()
         elif ok and call is None and (heard := self._listeners.get(channel)):
             heard(tag)
         if future is None:  # this rank only listens

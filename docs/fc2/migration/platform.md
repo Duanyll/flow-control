@@ -28,7 +28,7 @@ Use `Reader.map`, `for_each` and `asyncio.to_thread` for the [preprocessing pipe
 | `serving/entry.py`, `serving/request.py` | Run an HTTP entry on one rank. Validate per-request sampler and processor settings against the deployed actors. Keep the actor declarations fixed. |
 | Optional `serving/gradio.py`, `serving/tasks/*.py` | Adapt the [FC1 UI](../../scripts/serving.md) for text, editing, control, inpainting and layers. Keep custom templates in the corresponding plugin. |
 
-Changing a sampler uses a fresh configuration per request. Loading a checkpoint into an existing actor needs an actor operation and a request boundary that protects the update on every participating rank. `broadcast` alone provides no atomic switch. Replacing the actor graph or changing shard membership in place would require a new deployment primitive. Restart the job for these changes unless live replacement becomes a requirement.
+Changing a sampler uses a fresh configuration per request. Loading a checkpoint into an existing actor needs an actor operation and a request boundary that protects the update on every participating rank. Independent RPCs cannot make that update atomic. Replacing the actor graph or changing shard membership in place would require a new deployment primitive. Restart the job for these changes unless live replacement becomes a requirement.
 
 ## Run management and tools
 

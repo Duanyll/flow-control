@@ -2,6 +2,8 @@
 
 import asyncio
 import threading
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Literal
 
 import pytest
@@ -51,6 +53,37 @@ class Probe(Actor):
     async def sample(self, row: Row) -> int:
         assert "unrelated" not in row
         return await self.twice("x", row["x"])
+
+
+@op.world
+def record_world(values: Mapping[str, list[int]]) -> None:
+    for name, items in values.items():
+        actor = current().actors[name]
+        assert isinstance(actor, Probe)
+        assert threading.get_ident() == actor._calls[0][1]
+        actor._calls.append((actor.use, items.pop()))
+
+
+class Record(Entry):
+    async def main(self) -> None:
+        values = {"teacher": [5], "policy": [1]}
+        await record_world(MappingProxyType(values))
+        # Even the hub runs a snapshot. No caller-owned lists cross threads.
+        assert values == {"teacher": [5], "policy": [1]}
+
+
+def test_single_rank_world_operation_across_actors() -> None:
+    rt = Runtime(
+        device="cpu",
+        actors={"policy": Probe(), "teacher": Probe()},
+        entry=Record(),
+        placements={"default": {"policy": "train", "teacher": "sample"}},
+    )
+    rt.run()
+    policy, teacher = rt.actors.values()
+    assert isinstance(policy, Probe) and isinstance(teacher, Probe)
+    assert policy._calls[-2] == ("train", 1)
+    assert teacher._calls[-2] == ("sample", 5)
 
 
 class Program(Entry):

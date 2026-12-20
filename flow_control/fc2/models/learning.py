@@ -62,6 +62,12 @@ class LearnableMixin(VariantsMixin):
     _grad_forwards: int = PrivateAttr(default=0)
     _count_hooks: list[RemovableHandle] = PrivateAttr(default_factory=list)
 
+    def check_training_use(self) -> None:
+        if (use := self.use) not in ("default", "train"):
+            raise RuntimeError(
+                f"Actor {self.name!r} cannot train while awake for {use!r}"
+            )
+
     def check_training_mesh(self) -> None:
         world = current().world
         topology = world.topology.get(self.name)
@@ -129,8 +135,9 @@ class LearnableMixin(VariantsMixin):
         self._optimizer.load_state_dict(state["optimizer"])
         self._scheduler.load_state_dict(state["scheduler"])
 
-    @op.spmd(use="train")
+    @op.spmd
     def backward(self, loss: Tensor, *, sync: bool = True) -> None:
+        self.check_training_use()
         assert self.learn is not None
         declared = self.learn.grad_forwards_per_backward
         if declared is not None:
@@ -152,7 +159,7 @@ class LearnableMixin(VariantsMixin):
             self.model.train()
         loss.backward()
 
-    @op.spmd(use="train")
+    @op.spmd
     def step(self) -> None:
         if self.learn is None or self._optimizer is None or self._scheduler is None:
             raise RuntimeError(
@@ -198,7 +205,7 @@ class LearnableMixin(VariantsMixin):
         )
         self._scheduler.load_state_dict(state["scheduler"])
 
-    @op(use="train")
+    @op
     def training_state(self) -> dict[str, Any]:
         state = self._optimizer_state()
         assert self.learn is not None
@@ -210,7 +217,7 @@ class LearnableMixin(VariantsMixin):
             }
         )
 
-    @op(use="train")
+    @op
     @torch.no_grad()
     def restore(self, state: dict[str, Any]) -> None:
         if self.learn is None or self._optimizer is None:

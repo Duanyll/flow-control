@@ -10,6 +10,7 @@ import time
 from contextlib import ExitStack
 from typing import Literal
 
+import torch
 from pydantic import PrivateAttr
 
 from flow_control.fc2.runtime import (
@@ -23,11 +24,17 @@ from flow_control.fc2.runtime import (
     op,
     rpc,
 )
+from flow_control.fc2.runtime.device import OpRejected
 
 
 class Member(Actor):
     type: Literal["member"] = "member"
     _started: int = PrivateAttr(default=0)
+
+    @op.spmd
+    def step(self) -> None:
+        if self.use == "sample":
+            raise RuntimeError("Cannot train in a sampling placement")
 
     @op.batch(limit=2, sharded=True)
     def forward(self, key: int, xs: list[int]) -> list[tuple[int, int]]:
@@ -76,6 +83,118 @@ class Late(Entry):
         await current().world.entries.barrier()
 
 
+class WrongUse(Entry):
+    policy: ActorName[Member] = Binding("policy", Member)
+    queued: bool
+
+    async def main(self) -> None:
+        rt = current()
+        if self.queued:
+            # Both calls pass the local check. The hub orders the switch
+            # before the step, so the device must catch the mismatch.
+            await asyncio.gather(
+                rt.switch("draw"), self.policy.get().step(), return_exceptions=True
+            )
+            return
+        # Rank 0 has joined the round before the switch. Rank 1 must not
+        # recover locally and let its next step match rank 0's first step.
+        if rt.world.rank == 0:
+            step = asyncio.create_task(self.policy.get().step())
+            await asyncio.sleep(0)
+            await rt.switch("draw")
+            await step
+        else:
+            await rt.switch("draw")
+            try:
+                await self.policy.get().step()
+            except RuntimeError:
+                raise AssertionError("SPMD placement error was recoverable") from None
+
+
+class BadSwitch(Entry):
+    async def main(self) -> None:
+        rt = current()
+        try:
+            await rt.switch("missing" if rt.world.rank else "default")
+        except ValueError:
+            # A local rejection would let this later call match rank 0's first.
+            await rt.switch("default")
+
+
+@op.world
+def check_world(values: list) -> None:
+    if current().world.rank == 0:
+        # A rejection reaches the confirmation task through its future.
+        # A passive rank has no entry to notice that task failed.
+        raise OpRejected("Failure on passive hub")
+
+
+class BadWorld(Entry):
+    async def main(self) -> None:
+        rt = current()
+        if rt.world.entries.size == 1:
+            await check_world([])
+            return
+        try:
+            await check_world([torch.ones(1)] if not rt.world.rank else [])
+        except TypeError:
+            raise AssertionError("An entry skipped the world operation") from None
+
+
+class BadGather(Entry):
+    async def main(self) -> None:
+        rt = current()
+        value = torch.ones(1, requires_grad=rt.world.rank == 0)
+        try:
+            await rt.world.entries.gather("bad", {"nested": [value]})
+        except ValueError:
+            raise AssertionError("A rank left the round") from None
+
+
+class Shard(Actor):
+    @op.batch(limit=1, sharded=True)
+    def exchange(self, sender: int, xs: list[int]) -> list[int]:
+        # A receiver with no local requests must never skip the collective
+        # and let its peer match a later launch.
+        if self.use != ("train" if current().world.rank == sender else "sample"):
+            raise RuntimeError("Receiver must be awake for sampling")
+        self.shard_gather(len(xs))
+        return xs
+
+
+class Sending(Entry):
+    shard: ActorName[Shard] = Binding("shard", Shard)
+
+    async def main(self) -> None:
+        await self.shard.get().exchange(0, 1)
+
+
+class Recorder(Actor):
+    _seen: list[int] = PrivateAttr(default_factory=list)
+
+    @op.batch(limit=2, sharded=True)
+    def record(self, key: int, xs: list[int]) -> list[int]:
+        if not self._seen and current().world.rank == 0:
+            time.sleep(0.3)  # let rank 1 finish both launches
+        self._seen.append(key)
+        return xs
+
+    def close(self) -> None:
+        assert sorted(self._seen) == [1, 2], self._seen
+
+
+class Leaving(Entry):
+    recorder: ActorName[Recorder] = Binding("recorder", Recorder)
+
+    async def main(self) -> None:
+        calls = [asyncio.create_task(self.recorder.get().record(k, 1)) for k in (1, 2)]
+        await asyncio.sleep(0)  # both partial batches submitted, neither announced
+        for call in calls:
+            call.cancel()
+        await asyncio.wait(calls)
+        assert all(call.cancelled() for call in calls)
+
+
 class Cancelling(Entry):
     async def main(self) -> None:
         rt = current()
@@ -109,6 +228,58 @@ def _failing() -> None:
 
 def _late() -> None:
     Runtime(device="cpu", entry=Late(), collective_timeout_seconds=2).run()
+
+
+def _wrong_use(queued: bool) -> None:
+    Runtime(
+        device="cpu",
+        actors={"policy": Member()},
+        entry=WrongUse(queued=queued),
+        sharded=("policy",),
+        placements={"draw": {"policy": "sample"} if queued else {}},
+        collective_timeout_seconds=5,
+    ).run()
+
+
+def _bad_switch() -> None:
+    Runtime(device="cpu", entry=BadSwitch(), collective_timeout_seconds=5).run()
+
+
+def _bad_world(entries: tuple[int, ...] | None) -> None:
+    Runtime(
+        device="cpu",
+        entry=BadWorld(),
+        entry_ranks=entries,
+        collective_timeout_seconds=5,
+    ).run()
+
+
+def _bad_gather() -> None:
+    Runtime(device="cpu", entry=BadGather(), collective_timeout_seconds=5).run()
+
+
+def _bad_shard() -> None:
+    Runtime(
+        device="cpu",
+        actors={"shard": Shard()},
+        entry=Sending(),
+        entry_ranks=(0,),
+        sharded=("shard",),
+        placements={"fit": {"shard": "train"}},
+        initial="fit",
+        collective_timeout_seconds=5,
+    ).run()
+
+
+def _leaving() -> None:
+    Runtime(
+        device="cpu",
+        actors={"recorder": Recorder()},
+        entry=Leaving(),
+        entry_ranks=(1,),
+        sharded=("recorder",),
+        batch_wait_seconds=0.3,
+    ).run()
 
 
 def _cancelling() -> None:
@@ -189,10 +360,68 @@ def test_cancelled_rpc_returns() -> None:
     assert codes == [0, 0], errors
 
 
+def test_spmd_rejection_ends_the_job() -> None:
+    codes, errors = _ranks("wrong_use", 2, timeout=60)
+    assert codes == [1, 1], errors
+    assert "Actor 'policy' is not ready on rank 1" in errors[1], errors
+    assert "Rank 1 left before the job agreed to exit" in errors[0], errors
+    codes, errors = _ranks("queued_wrong_use", 2, timeout=60)
+    assert codes == [1, 1], errors
+    assert any(
+        "RuntimeError: Cannot train in a sampling placement" in error
+        for error in errors
+    ), errors
+
+
+def test_invalid_switch_cannot_skip_a_round() -> None:
+    codes, errors = _ranks("bad_switch", 2, timeout=60)
+    assert codes == [1, 1], errors
+    assert "ValueError: Unknown placement 'missing'" in errors[1], errors
+
+
+def test_passive_shard_cannot_reject_a_launch_locally() -> None:
+    codes, errors = _ranks("bad_shard", 2, timeout=60)
+    assert codes == [1, 1], errors
+    assert "RuntimeError: Receiver must be awake for sampling" in errors[1], errors
+    assert "Rank 1 left before the job agreed to exit" in errors[0], errors
+
+
+def test_world_failure_ends_the_job() -> None:
+    for scenario, message in (
+        ("bad_arguments", "without tensors"),
+        ("bad_world", "Failure on passive hub"),
+    ):
+        codes, errors = _ranks(scenario, 2, timeout=60)
+        assert codes == [1, 1], errors
+        assert message in errors[0], errors
+        assert "Rank 0 left before the job agreed to exit" in errors[1], errors
+
+
+def test_gather_rejects_grad_on_the_hub() -> None:
+    codes, errors = _ranks("bad_gather", 2, timeout=60)
+    assert codes == [1, 1], errors
+    assert "CPU tensors without gradients" in errors[0], errors
+
+
+def test_exit_waits_for_other_ranks_partial_batches() -> None:
+    # On 6868521 the hub flushed before rank 1 proposed either batch.
+    # It stopped after the first launch, silently dropping the second.
+    codes, errors = _ranks("leaving", 2, timeout=60)
+    assert codes == [0, 0], errors
+
+
 if __name__ == "__main__":
     {
         "replicas": _replicas,
         "failing": _failing,
         "late": _late,
         "cancelling": _cancelling,
+        "wrong_use": lambda: _wrong_use(False),
+        "queued_wrong_use": lambda: _wrong_use(True),
+        "bad_switch": _bad_switch,
+        "bad_shard": _bad_shard,
+        "bad_arguments": lambda: _bad_world(None),
+        "bad_world": lambda: _bad_world((1,)),
+        "bad_gather": _bad_gather,
+        "leaving": _leaving,
     }[sys.argv[1]]()

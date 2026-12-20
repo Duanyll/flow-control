@@ -82,20 +82,23 @@ class DiT(LearnableMixin):
     async def velocity(
         self, row: Row, *, variant: str = "default", grad: bool = False
     ) -> Tensor:
+        if grad:
+            self.check_training_use()
         return await self._velocity((self.resolve(variant), grad), row)
 
     async def padding_loss(self) -> Tensor:
         """An empty replica still needs a gradient graph for its reduction."""
+        self.check_training_use()
         output = await self._velocity((self.resolve("default"), True), None)
         return output[:0].sum()
 
-    @op.batch(
-        limit="micro_batch_size",
-        sharded=True,
-        use=lambda key: "train" if key[1] else None,
-    )
+    @op.batch(limit="micro_batch_size", sharded=True)
     def _velocity(self, key: tuple[str, bool], rows: list[Row | None]) -> list[Tensor]:
         variant, grad = key
+        if grad:
+            # The placement can change while batching. Empty shard members
+            # must perform the same check before the first collective.
+            self.check_training_use()
         if self.model.training != grad:
             self.model.train(grad)
         with self.use_variant(variant), torch.set_grad_enabled(grad):

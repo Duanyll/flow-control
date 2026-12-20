@@ -167,8 +167,9 @@ class _Writer(dcp.FileSystemWriter):
         logger.info("Saved step %d to %s", self.header["step"], self.root)
 
 
-@op.spmd(use="train")
+@op.spmd
 def _start_dcp(model: LearnableMixin, root: Path, progress: dict[str, int]) -> Future:
+    model.check_training_use()
     slot = _manifest(root, reserve=True)["slot"]
     writer = _Writer(
         root, {**progress, "slot": slot, "variants": model.variant_config()}
@@ -186,8 +187,9 @@ def _start_dcp(model: LearnableMixin, root: Path, progress: dict[str, int]) -> F
     return result
 
 
-@op.spmd(use="train")
+@op.spmd
 def _load_dcp(model: LearnableMixin, root: Path, plan: dict[str, int]) -> int:
+    model.check_training_use()
     header = _manifest(root)
     if not header:
         raise FileNotFoundError(f"No completed checkpoint in {root}")
