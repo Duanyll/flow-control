@@ -153,7 +153,7 @@ if __name__ == "__main__":
                 return [Row(batch=step, policy_version=version)]
 
             events.append((step, version))
-            return [asyncio.create_task(rows())]
+            return Pending([asyncio.create_task(rows())])
 
         step = start
         async for (row,) in entry(depth).batches(start, launch):
