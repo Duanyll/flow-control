@@ -92,6 +92,19 @@ A checkpoint directory holds one DCP directory per snapshot, in three tiers. **R
 
 Epoch order comes from the Steps seed. The sample key, epoch and purpose determine each random draw. For bitwise GPU comparisons, set `CUBLAS_WORKSPACE_CONFIG=:4096:8` before launch and `torch.use_deterministic_algorithms(True)` before running either program.
 
+### Sample with a snapshot
+
+```jsonc
+{
+  "entry": {
+    "type": "inference",
+    "checkpoint": "runs/fc2/checkpoints"  // a root: its newest snapshot. Or one snapshot directory, or a .pt file
+  }
+}
+```
+
+The policy declares the `loader`, `trainable` and `variants` it was trained with. `learn` can be left out. `flow_control.fc2.checkpoints.weights.load_snapshot` replaces the trainable parameters, EMA weights and other variant copies on every rank that hosts the actor, sharded or not, whichever layout the training run had, and refuses a snapshot of another declaration. Each forward runs on the old or on the new weights. A program that calls it in a running job first awaits the sampling it has in flight on that actor.
+
 ### Compare LoRA variants
 
 ```sh

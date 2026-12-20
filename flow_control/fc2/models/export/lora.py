@@ -112,26 +112,6 @@ def check_scale(scale: float) -> None:
         raise ValueError(f"LoRA fuse scale must be finite, got {scale}.")
 
 
-def snapshot(path: Path | str) -> Path:
-    """A training snapshot: a `.pt` file, a committed DCP snapshot directory, or
-    the newest committed snapshot of a checkpoint root (its final one, if any)."""
-    path = Path(path)
-    if path.suffix == ".pt":
-        if not path.is_file():
-            raise FileNotFoundError(f"No checkpoint file {path}")
-        return path
-    if (path / ".metadata").is_file():
-        return path
-    found = manifest.snapshots(path)
-    if not found:
-        raise FileNotFoundError(
-            f"Not an FC2 checkpoint: {path} (no .pt file, committed snapshot "
-            "directory or checkpoint root with one)"
-        )
-    logger.info("Reading the newest snapshot of %s: %s", path, found[-1].directory)
-    return found[-1].directory
-
-
 # --------------------------------- trained slots -------------------------------- #
 
 
@@ -222,7 +202,7 @@ def export(
     for a lora variant's `path`. Returns the file written."""
     output = new_output(output_dir)
     check_weight_name(weight_name)
-    lora, slots = trained_slots(dit, snapshot(checkpoint), variant)
+    lora, slots = trained_slots(dit, manifest.resolve(Path(checkpoint)), variant)
     if native:
         output.mkdir(parents=True)
         path = output / f"{variant}.safetensors"

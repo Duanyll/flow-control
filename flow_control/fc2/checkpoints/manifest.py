@@ -110,6 +110,26 @@ def latest(root: Path) -> Path | None:
     return root / name
 
 
+def resolve(path: Path) -> Path:
+    """The training snapshot `path` names: a `.pt` file, a committed snapshot
+    directory, or the newest committed snapshot of a checkpoint root (its
+    final one, if any). Blocking."""
+    if path.suffix == ".pt":
+        if not path.is_file():
+            raise FileNotFoundError(f"No checkpoint file {path}")
+        return path
+    if (path / _COMMITTED).is_file():
+        return path
+    found = snapshots(path)
+    if not found:
+        raise FileNotFoundError(
+            f"Not an FC2 checkpoint: {path} (no .pt file, committed snapshot "
+            "directory or checkpoint root with one)"
+        )
+    logger.info("Reading the newest snapshot of %s: %s", path, found[-1].directory)
+    return found[-1].directory
+
+
 def reserve(root: Path, tier: Tier, step: int) -> str:
     """Name and claim the directory the next save of `tier` writes. The leader
     only: a rolling save takes the slot `latest.json` does not name."""
@@ -202,6 +222,9 @@ if __name__ == "__main__":
             (55, "rolling"),
             (55, "final"),
         ]
+        # A path names itself, a root its newest snapshot: the final one.
+        assert resolve(first) == first
+        assert resolve(root).name == "step_0000055_final"
         # The last commit is resumed, and the next rolling save spares it.
         assert latest(root) == first and reserve(root, "rolling", 60) == "b"
         assert latest(root) == first and header(first) == {"step": 55}

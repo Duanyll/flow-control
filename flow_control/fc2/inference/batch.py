@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import NonNegativeInt, PositiveInt
 
-from flow_control.fc2.checkpoints.weights import load_weights
+from flow_control.fc2.checkpoints.weights import load_snapshot
 from flow_control.fc2.data import Reader, Source
 from flow_control.fc2.observability import events
 from flow_control.fc2.observability.run import Run, observed
@@ -85,12 +85,13 @@ class BatchGeneration(Generation):
 class BatchInference(BatchGeneration, Entry):
     type: Literal["inference"] = "inference"
     checkpoint: Path | None = None
-    """Sample with the weights of this training snapshot."""
+    """Sample with the weights of this training snapshot: a `.pt` file, a
+    snapshot directory, or a checkpoint root for its newest snapshot."""
     run: Run | None = None
 
     @observed
     async def main(self) -> None:
         if self.checkpoint is not None:
-            await load_weights(self.sampling.dit.name, str(self.checkpoint))
+            await load_snapshot(self.sampling.dit.name, self.checkpoint)
         await events.step(0)
         await self.generate(self.output.path)
