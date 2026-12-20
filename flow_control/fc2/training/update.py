@@ -55,7 +55,13 @@ def _reduce(parts: list[dict[str, Any]]) -> dict[str, float]:
     """The same global loss and metric means on every entry."""
     result = {"loss": sum(part["loss"] for part in parts) / len(parts)}
     trained = max(1, sum(part["count"] for part in parts))
-    for name in sorted({name for part in parts for name in part["metrics"]}):
+    names = sorted({name for part in parts for name in part["metrics"]})
+    if "loss" in names:
+        raise ValueError(
+            "A loss metric named 'loss' would replace the update's global loss; "
+            "report a training row's own loss as 'item_loss'"
+        )
+    for name in names:
         result[name] = sum(part["metrics"].get(name, 0.0) for part in parts) / trained
     return result
 

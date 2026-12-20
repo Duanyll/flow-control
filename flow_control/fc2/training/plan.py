@@ -24,9 +24,11 @@ async def rollout_update(
 ) -> Update:
     """One update over every training row of this entry's ranked candidates.
 
-    `total` counts the rows the whole batch returned. A candidate weighs the
-    same however many rows it expands to: each of them carries an equal share
-    of its `loss_weight`. Every entry makes this call.
+    `total` counts the rows the whole batch returned. Every training row
+    carries its candidate's full `loss_weight`, and an update's loss is the
+    mean of `loss_weight * loss` over its training rows on all entries, rows
+    of zero-weight candidates counted but not forwarded. Every entry makes
+    this call.
     """
     entries = current().world.entries
     rows: list[Row] = []

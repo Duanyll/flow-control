@@ -23,7 +23,7 @@ class GrpoDynamics(BaseRolloutDynamics):
     train_predictor: Prediction = ModelPrediction()
     """Evaluates the policy and the reference at each replayed step."""
     variant: str = "default"
-    ref: str = "base"
+    ref: str = "ref"
     kl_beta: NonNegativeFloat = 0.0
     clip_range: float = Field(default=0.0001, gt=0, lt=1)
     adv_clip_max: PositiveFloat = 5.0

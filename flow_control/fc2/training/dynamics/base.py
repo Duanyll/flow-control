@@ -66,14 +66,17 @@ class BaseRolloutDynamics(BaseDynamics):
         """
         return {}
 
-    async def finish(self, rows: list[Row], batch: Update) -> dict[str, Any]:
-        """The state for the next prompt batch.
+    async def finish(
+        self, rows: list[Row], batch: Update
+    ) -> tuple[dict[str, Any], dict[str, float]]:
+        """The state for the next prompt batch and metrics of this one.
 
         Every entry calls this after the last update on `rows` and before the
-        policy's epoch update, so it may use entry exchanges. The result must
-        be the same on every entry.
+        policy's epoch update, so it may use entry exchanges. Both results must
+        be the same on every entry. The metrics are reported with the batch's
+        last update.
         """
-        return dict(batch.state)
+        return dict(batch.state), {}
 
 
 rollout_dynamics_registry = Registry("fc2.rollout_dynamics", base=BaseRolloutDynamics)

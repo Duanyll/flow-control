@@ -93,7 +93,7 @@ The entries exchange their numeric tables with `world.entries.gather`. A prompt 
 
 Each standard deviation uses population variance and adds `eps` (default 0.0001). A custom estimator can declare `fields` or a program can override `advantage_fields` to include scalar flags. Its `Advantages` holds one value per returned row and optional loss weights in [0, 1].
 
-The objective is `sum(loss_weight * loss) / number_of_returned_rows`. An advantage of zero can still produce a reconstruction or KL gradient. Zero-weight rows remain in the statistics and denominator and skip the training forward. Omit an opponent from the returned rows to exclude it from both. An all-zero-weight batch still takes an optimizer step, which can apply momentum or weight decay.
+An update's objective is the mean of `loss_weight * loss` over its training rows on all entries. Every training row of a candidate (an endpoint timestep, a replayed step) carries the candidate's full `loss_weight`. An advantage of zero can still produce a reconstruction or KL gradient. Zero-weight rows remain in the statistics and denominator and skip the training forward. Omit an opponent from the returned rows to exclude it from both. An all-zero-weight batch still takes an optimizer step, which can apply momentum or weight decay.
 
 `micro_batch` limits rows sharing one backward per entry. A replica with no work in a round participates through one minimal zero-gradient forward. Use the default deferred gradient reduction for variable forward counts.
 

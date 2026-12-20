@@ -69,7 +69,7 @@ class ConditionImage(BaseModel):
 
     def _select(self, row: Mapping[str, Any], field: str) -> torch.Tensor:
         value = row.get(field)
-        if isinstance(value, list):
+        if isinstance(value, list | tuple):
             index = self.index or 0
             if index >= len(value):
                 raise IndexError(

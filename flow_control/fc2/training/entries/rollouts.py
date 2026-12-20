@@ -117,7 +117,8 @@ class BaseRollouts(Entry, ABC):
         self, rows: list[Row], step: int, state: Mapping[str, Any]
     ) -> tuple[dict[str, float], dict[str, Any]]:
         """Train on one scored prompt batch. Returns the metrics of its last
-        update and the state the dynamics carries to the next batch."""
+        update joined with those of `finish`, and the state the dynamics
+        carries to the next batch."""
         ranking = await rank_rows(self.rollout, rows)
         report_ranking(self.rollout, ranking, step)
         update = await rollout_update(
@@ -130,7 +131,8 @@ class BaseRollouts(Entry, ABC):
             state=state,
         )
         metrics = await self.dynamics.update(update)
-        return metrics, await self.dynamics.finish(ranking.rows, update)
+        state, finished = await self.dynamics.finish(ranking.rows, update)
+        return {**metrics, **finished}, state
 
     @observed
     async def main(self) -> float | None:
