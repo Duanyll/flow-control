@@ -8,7 +8,9 @@ from typing import Any
 
 from pydantic import PositiveInt
 
-from flow_control.fc2.data import Reader, Source
+from flow_control.fc2.data import Plan, Reader, Source
+from flow_control.fc2.data.plans.auto import AutoPlan
+from flow_control.fc2.data.plans.base import PLAN_VERSION
 from flow_control.fc2.models import DiT
 from flow_control.fc2.observability import events
 from flow_control.fc2.observability.run import Run, observed
@@ -21,7 +23,7 @@ from ..checkpoint import Checkpoint, saves
 from ..dynamics.base import RolloutDynamics
 from ..metrics import report_ranking, report_update
 from ..plan import rollout_update
-from ..prompts import PromptSampling, prompt_indices
+from ..prompts import PromptSampling, check_prompts, prompt_indices
 from ..ranking import rank_rows
 from ..validation import Validation
 
@@ -37,6 +39,8 @@ class BaseRollouts(Entry, ABC):
     steps: PositiveInt
     prompts: PositiveInt = 1
     prompt_sampling: PromptSampling = "chunked"
+    plan: Plan = AutoPlan()
+    """The order of each pass over the prompts that `chunked` reads."""
     micro_batch: PositiveInt = 1
     concurrency: PositiveInt = 4
     max_in_flight: PositiveInt | None = None
@@ -63,8 +67,8 @@ class BaseRollouts(Entry, ABC):
         """Return when every local program has released the sampling policy."""
         entries = current().world.entries
         groups: dict[int, asyncio.Task[list[Row]]] = {}
-        indices = prompt_indices(
-            self.prompt_sampling, len(reader), self.prompts, step, self.seed
+        indices = await prompt_indices(
+            self.prompt_sampling, self.plan, reader, self.prompts, step, self.seed
         )
 
         async def generate(prompt_id: int, sampled: asyncio.Event) -> list[Row]:
@@ -141,8 +145,13 @@ class BaseRollouts(Entry, ABC):
         if self.checkpoint:
             self.checkpoint.check_path()
         async with self.data.open() as reader:
-            if not len(reader):
-                raise ValueError("Rollout training needs at least one prompt")
+            check_prompts(
+                self.prompt_sampling,
+                self.plan,
+                reader,
+                self.prompts,
+                current().world.entries.size,
+            )
             if not self.data.prepared:
                 reader = reader.map(self.processor.prepare_inference_row)
             return await self._run(reader, policy)
@@ -151,6 +160,9 @@ class BaseRollouts(Entry, ABC):
         plan = dict(
             size=len(reader),
             prompts=self.prompts,
+            order=rollout_seed(
+                0, PLAN_VERSION, self.prompt_sampling, self.plan.model_dump_json()
+            ),
             rollout=rollout_seed(0, self.rollout.model_dump_json()),
             seed=self.seed,
         )

@@ -9,7 +9,7 @@ uv run flow-control fc2 examples/fc2/grpo.jsonc
 
 ## Who owns a prompt?
 
-One update reads `entry.prompts` consecutive rows, wrapping at the end of the source. Each prompt occurrence belongs to one entry rank, round-robin. That rank prepares its conditions once and calls the [program](../../flow_control/fc2/rollouts/base.py). The program controls fan-out within a group. Model calls follow actor placement.
+One update reads `entry.prompts` distinct rows, the same on every entry. With `prompt_sampling` `chunked` (default) they are the next rows of `entry.plan`'s order, one pass after another, so a batch's prompts are adjacent in cost. `independent` draws a fresh seeded random subset for every batch. Each prompt occurrence belongs to one entry rank, round-robin. That rank prepares its conditions once and calls the [program](../../flow_control/fc2/rollouts/base.py). The program controls fan-out within a group. Model calls follow actor placement.
 
 - `run(prompt, *, seed, sample_one, processor, sampled)` returns the rows to rank and train. Each carries a scalar or tuple `reward`. Keep temporary samples, scores and image tasks in local variables.
 - `sample_one(row, *, seed, sampler, variant=None)` initializes noise and calls the dynamics. Give each candidate a distinct seed. The input row, sampler and variant can differ across calls.
@@ -111,4 +111,4 @@ Lookahead starts batch 1 before updating on batch 0. Each rank waits for every l
 
 After `sampled()`, further policy reads can observe different versions between calls. Finish any reads that require stable weights before signaling. The [runtime](runtime.md) orders sharded forwards with mesh-wide backward and optimizer operations. The program still owns the choice of policy version.
 
-Checkpoints save the policy, completed step, input size, prompt count, seed and rollout config fingerprint. Resume with `--update 'entry.checkpoint.resume=true'` and increase `entry.steps` if needed. Keep the same input order and recipe. Lookahead discards in-flight work and resamples after restart. Earlier FC2 rollout checkpoints lack the new plan field. When migrating a recipe, move `entry.candidates`, `entry.reward` and `entry.dynamics.sampler` under `entry.rollout` and start a new checkpoint path.
+Checkpoints save the policy, completed step, input size, prompt count, seed and fingerprints of the prompt order and rollout config. Resume with `--update 'entry.checkpoint.resume=true'` and increase `entry.steps` if needed. Keep the same input order and recipe. Lookahead discards in-flight work and resamples after restart. Earlier FC2 rollout checkpoints lack the new plan field. When migrating a recipe, move `entry.candidates`, `entry.reward` and `entry.dynamics.sampler` under `entry.rollout` and start a new checkpoint path.
