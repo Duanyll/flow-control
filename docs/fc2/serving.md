@@ -10,6 +10,17 @@ The `serve` entry listens on `127.0.0.1:8000` by default. For multiple ranks use
 
 Use this server with trusted clients. There is no authentication. The native route accepts inline configurations using the deployment's registered components and named actors. Choose compatible processors, samplers and weights as you would for batch inference. An invalid combination can fail inside a device method and end the job.
 
+## Playground
+
+Open [the playground](http://127.0.0.1:8000/) on the serving host, or forward its port to your machine. The server includes the static page. No frontend build or separate process is needed.
+
+- **Deployment** shows the public models, routing tables, actor names, limits and resolved recipes. Select a recipe to inspect all processor and sampler defaults.
+- **Generate** and **Edit** build OpenAI Images requests from the deployed models and quality choices. Edit is available when a model has an edit or inpaint route. The [example](../../examples/fc2/serve.jsonc) only deploys text-to-image.
+- **Native** loads an editable copy of a recipe into the request JSON. Select an image field and use **Add image** to insert a multipart reference. You can also write a request using a named `recipe` instead of `generation`. Loading a different recipe replaces the editor contents and attachments.
+- Submit again while another request runs. **Recent requests** keeps active requests and up to 12 finished ones in the current tab until refresh. Select a row to inspect results, download individual PNGs or view the request and response metadata. **Resend** repeats the submitted body. Supply a seed to reuse the same noise. **Cancel** aborts the browser request. Device work already submitted may still finish.
+
+The page reads `GET /v1/fc2/deployment` for the deployment snapshot and `GET /v1/fc2/schema` for the native request's Pydantic JSON Schema. Monaco loads on demand from jsDelivr. If the browser cannot reach the CDN, the JSON text area still supports formatting, attachments and submission. Requests and uploads go to the same origin as the page.
+
 ## Native generation
 
 ```sh

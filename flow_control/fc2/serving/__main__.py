@@ -91,6 +91,15 @@ if __name__ == "__main__":
             )
             app = Server(config).application()
             async with TestClient(TestServer(app)) as client:
+                assert (await client.get("/")).content_type == "text/html"
+                info = await (await client.get("/v1/fc2/deployment")).json()
+                assert info["models"]["studio"]["edits"]["auto"] == "tie"
+                assert "loader" not in info["actors"]["policy"]
+                schema = await (await client.get("/v1/fc2/schema")).json()
+                # The preset was registered after importing the server.
+                assert "_Pixels" in schema["$defs"]
+                assert "seed" not in schema["$defs"]["Generation"]["properties"]
+                assert "reference_images" in schema["$defs"]["InputRow"]["properties"]
 
                 async def native(**fields: Any) -> list[dict[str, Any]]:
                     response = await client.post(
@@ -105,7 +114,8 @@ if __name__ == "__main__":
                 assert [sample["key"] for sample in pair] == ["blue:0", "blue:1"]
                 assert pair[0]["clean_image"] != pair[1]["clean_image"]
                 again = await native(
-                    generation=generation("t2i"), row=row | {"key": "blue:1"}
+                    generation=info["recipes"]["t2i"]["template"],
+                    row=row | {"key": "blue:1"},
                 )
                 assert again == pair[1:]
                 image = png(torch.zeros(1, 3, 8, 12))

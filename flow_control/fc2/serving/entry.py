@@ -17,6 +17,7 @@ from flow_control.fc2.runtime import Config, Entry, Row, current, entry_registry
 from flow_control.fc2.runtime.actors import check_bindings
 from flow_control.utils.logging import get_logger
 
+from .playground import mount
 from .protocol import (
     ImagesRequest,
     InvalidRequest,
@@ -155,6 +156,7 @@ class Server:
 
     def application(self) -> web.Application:
         app = web.Application(client_max_size=self.config.max_request_bytes)
+        mount(app, self.config)
         for route in ("fc2/generate", "images/generations", "images/edits"):
             app.router.add_post(f"/v1/{route}", self.handle)
         return app
