@@ -1,28 +1,37 @@
 """FLUX.2-dev's prompt encoder: hidden states of Mistral Small 3.1 over its chat template."""
 
 import asyncio
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 
 import torch
 from pydantic import PositiveInt, PrivateAttr
-from torch import Tensor
+from torch import Tensor, nn
 
-from flow_control.fc2.models.frozen import FrozenModel
+from flow_control.fc2.models.frozen_sharded import ShardedFrozenModel
 from flow_control.fc2.models.loader import ModelLoader
-from flow_control.fc2.runtime import Row, actor_registry, host, op
+from flow_control.fc2.runtime import Row, actor_registry, host
 from flow_control.utils.tensor import remove_alpha_channel, tensor_to_pil
 
 from .base import Encoder
 
 if TYPE_CHECKING:
-    from transformers import Mistral3ForConditionalGeneration, PixtralProcessor
+    from transformers import PixtralProcessor
+
+type Mode = tuple[int, tuple[int, ...] | None]
+"""Token length, and the padded image shape of a prompt with images."""
 
 
 @actor_registry.register("mistral3")
-class Mistral3Encoder(FrozenModel, Encoder):
+class Mistral3Encoder(ShardedFrozenModel, Encoder):
     """A system turn with the system prompt and a user turn with the prompt,
     padded to `max_sequence_length`. Every position is returned, so text-only
-    prompts share a forward."""
+    prompts share a forward.
+
+    The 24B network of FLUX.2-dev is 48 GB in bf16. Listed in the job's
+    `sharded` or `meshes`, with a `seed_checkpoint`, its decoder layers are
+    sharded across the ranks of the mesh. The token embedding, the vision
+    tower and its projector form the root unit.
+    """
 
     type: Literal["mistral3"] = "mistral3"
     loader: ModelLoader = ModelLoader(
@@ -41,6 +50,14 @@ class Mistral3Encoder(FrozenModel, Encoder):
     """Indices into the hidden states (0 is the token embedding), concatenated
     along the feature dimension."""
 
+    block_classes: ClassVar[tuple[str, ...]] = ("MistralDecoderLayer",)
+    runtime_fields: ClassVar[frozenset[str]] = ShardedFrozenModel.runtime_fields | {
+        "tokenizer_subfolder",
+        "encode_with_images",
+        "max_sequence_length",
+        "hidden_state_layers",
+    }
+
     _processor: "PixtralProcessor | None" = PrivateAttr(default=None)
 
     @property
@@ -50,12 +67,28 @@ class Mistral3Encoder(FrozenModel, Encoder):
         return self._processor
 
     def load(self) -> None:
-        from transformers import Mistral3ForConditionalGeneration, PixtralProcessor
+        from transformers import PixtralProcessor
 
         self._processor = self.loader.companion(
             PixtralProcessor, self.tokenizer_subfolder
         )
-        self.install(self.loader.build(Mistral3ForConditionalGeneration))
+        super().load()
+
+    def build(self, meta: bool) -> nn.Module:
+        from transformers import Mistral3ForConditionalGeneration as Release
+
+        loader = self.loader
+        release = loader.skeleton(Release) if meta else loader.build(Release)
+        # The hidden states need no logits: the language model and its vision
+        # tower, without the head that shares the token embedding's weight.
+        network = release.model
+        for module in network.modules():
+            for name, table in list(module.named_buffers(recurse=False)):
+                if name in ("inv_freq", "original_inv_freq"):
+                    # A real load leaves the rotary tables as constructed, in
+                    # fp32 and out of the state dict. A skeleton casts them.
+                    module.register_buffer(name, table.float())
+        return network
 
     def close(self) -> None:
         self._processor = None
@@ -68,11 +101,11 @@ class Mistral3Encoder(FrozenModel, Encoder):
         inputs = await asyncio.to_thread(self.tokenize, prompt, pictures, system_prompt)
         pixels = inputs.get("pixel_values")
         # Prompts of one length whose images were padded alike share a forward.
-        mode = (
+        mode: Mode = (
             inputs["input_ids"].shape[1],
             None if pixels is None else tuple(pixels.shape[1:]),
         )
-        return Row(prompt_embeds=await self._encode(mode, inputs.to(self.device)))
+        return Row(prompt_embeds=await self._forward(mode, inputs.to(self.device)))
 
     def tokenize(
         self, prompt: str, images: list[Tensor], system_prompt: str | None
@@ -123,22 +156,21 @@ class Mistral3Encoder(FrozenModel, Encoder):
             }
         )
 
-    @op.batch(limit="micro_batch_size")
-    @torch.no_grad()
-    def _encode(
-        self, mode: tuple[int, tuple[int, ...] | None], inputs: list[Row]
-    ) -> list[Tensor]:
-        # No inference_mode here. SFT backward can save these inputs for gradients.
+    def forward_batch(self, mode: Mode, inputs: list[Row]) -> list[Tensor]:
         batch = {key: torch.cat([x[key] for x in inputs]) for key in inputs[0]}
         if "pixel_values" in batch:
             batch["pixel_values"] = batch["pixel_values"].to(self.loader.dtype)
-        # The language model and its vision tower; the hidden states need no logits.
-        network = cast("Mistral3ForConditionalGeneration", self.model).model
-        states = network(
+        states = self.model(
             **batch, output_hidden_states=True, use_cache=False
         ).hidden_states
         embeds = torch.cat([states[i] for i in self.hidden_state_layers], dim=2)
         return list(embeds.split(1))
+
+    def _padding(self, mode: Mode) -> Row:
+        # One token reaches every decoder layer. A prompt with images enters
+        # no further unit: the vision tower is gathered with the root.
+        token = torch.zeros(1, 1, dtype=torch.long, device=self.device)
+        return Row(input_ids=token, attention_mask=torch.ones_like(token))
 
 
 if __name__ == "__main__":
@@ -162,7 +194,7 @@ if __name__ == "__main__":
         async def main(self) -> None:
             text, seeing = self.text.get(), self.seeing.get()
             sizes = []
-            text.model.get_submodule("model").register_forward_pre_hook(
+            text.model.register_forward_pre_hook(
                 lambda module, args, kwargs: sizes.append(len(kwargs["input_ids"])),
                 with_kwargs=True,
             )

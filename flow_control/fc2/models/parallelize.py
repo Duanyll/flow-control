@@ -39,16 +39,17 @@ def ensure_seed(
         raise RuntimeError(f"Cannot create seed {path}: {error[0]}")
 
 
-def shard(
+def materialize(
     model: nn.Module,
-    blocks: Sequence[nn.Module],
+    units: Sequence[nn.Module],
     mesh: DeviceMesh,
     device: torch.device,
     group: dist.ProcessGroup,
     path: Path,
     signature: str,
 ) -> None:
-    """Shard repeated blocks inside out, then restore the strict DTensor template.
+    """Shard `units` inside out and then the root around them, and restore the
+    strict DTensor template from the seed.
 
     `signature` is the JSON object the seed was declared with. A seed built
     from another one is rejected before its weights are read: DCP itself only
@@ -67,16 +68,28 @@ def shard(
             f"Seed {path} does not match this actor's declaration: {changed} changed "
             "since it was built. Point seed_checkpoint at a fresh path."
         )
-    for block in blocks:
-        fully_shard(block, mesh=mesh)
-    for copy in model.get_submodule("variants").children():
-        fully_shard(copy, mesh=mesh)
+    for unit in units:
+        fully_shard(unit, mesh=mesh)
     fully_shard(model, mesh=mesh)
     model.to_empty(device=device)
     state = {"model": model.state_dict()}
     dcp.load(state, checkpoint_id=path, process_group=group)
     model.load_state_dict(state["model"], strict=True)
-    if any(model.get_submodule("variants").children()):
+
+
+def shard(
+    model: nn.Module,
+    blocks: Sequence[nn.Module],
+    mesh: DeviceMesh,
+    device: torch.device,
+    group: dist.ProcessGroup,
+    path: Path,
+    signature: str,
+) -> None:
+    """Materialize a DiT: its repeated blocks, then its full variant copies."""
+    copies = list(model.get_submodule("variants").children())
+    materialize(model, [*blocks, *copies], mesh, device, group, path, signature)
+    if copies:
         # An independent copy can be the first branch called. FSDP2 otherwise
         # lazily marks that child as root, then fails on the first base call.
         # unshard() initializes a parameter group but does not discover roots.
