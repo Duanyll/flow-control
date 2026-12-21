@@ -8,6 +8,12 @@ The inventories cover FC1's built-in modules. Existing experiments under `flow_c
 | Samplers, scoring, programs and objectives | [Algorithms](algorithms.md) | Compare seeded trajectories and losses with FC1. Exercise both local replay and delegated endpoint sampling. |
 | Data, inference, serving, observability and deployment | [Platform](platform.md) | Feed the same request through online, cached and batch paths. Check committed progress after restart. |
 
+## Comparing runs
+
+When translating a recipe, set `validation.at_start` and the grid's `steps` explicitly. FC1 defaults to an initial validation and 50 steps. FC2 defaults to no initial validation and 20 steps. Carry over the optimizer's weight decay and each EMA variant's warmup, including the separate schedule for `old` in NFT.
+
+For a numerical comparison, pass the same packed initial noise to both samplers. FC1's rollout runner draws it in the model dtype, by default on the device, before packing. FC2 draws packed fp32 noise on the host. A shared seed alone therefore gives different inputs. Match the physical batch size and GPU model as well, since small differences in a bf16 forward can accumulate over the trajectory.
+
 ## Dependency direction
 
 An arrow means the module on the left imports the module on the right. The same direction applies to annotations.
@@ -36,6 +42,7 @@ The current primitives cover the ordinary ports listed above. A few deployment c
 
 - Overlapping sharded forwards with mesh-wide updates uses `@op.batch(sharded=True, ...)` and `@op.spmd`. Each algorithm decides which reads need a stable policy version.
 - Model replacement across live replicas needs a coordinated switch. Changing mesh membership or the actor graph currently requires restarting the deployment.
+- A world call such as a snapshot load can keep one rank busy while a peer reaches the next sharded forward. The peer's alignment wait counts toward `collective_timeout_seconds`. Leave it unset or allow for the slowest load.
 - GRPO replay stays on the sampling rank. Delegating trajectories with remote lifetimes or broadcasting updates for a fully asynchronous learner would require additional design.
 
 Keep placement and variant names as they are while porting. A component can use an actor binding, a named use or a variant alias without changing the runtime's dependency model.
