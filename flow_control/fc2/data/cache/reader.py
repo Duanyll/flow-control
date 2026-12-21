@@ -2,8 +2,9 @@
 
 import io
 from pathlib import Path
-from threading import Condition
+from threading import Condition, RLock
 from typing import Any
+from weakref import finalize
 
 import lmdb
 import torch
@@ -11,6 +12,35 @@ import torch
 from .index import INDEX_FILE, IndexEntry, read_entries, read_meta
 
 SHARDS_DIR = "shards"
+
+# LMDB allows one environment per path per process. Training and validation
+# may read overlapping caches in different orders, with different row limits.
+_environments: dict[str, tuple[lmdb.Environment, int]] = {}
+_lock = RLock()
+
+
+def _acquire(root: Path) -> lmdb.Environment:
+    path = str(root.resolve())
+    with _lock:
+        if path in _environments:
+            env, count = _environments[path]
+        else:
+            # A row spans many pages. Readahead fetches them in few requests:
+            # cold 2 MB rows read about 9x faster on NFS than page by page.
+            env, count = lmdb.open(path, readonly=True, lock=False), 0
+        _environments[path] = env, count + 1
+        return env
+
+
+def _release(env: lmdb.Environment) -> None:
+    with _lock:
+        path = env.path()
+        _, count = _environments[path]
+        if count == 1:
+            env.close()
+            del _environments[path]
+        else:
+            _environments[path] = env, count - 1
 
 
 def shard_path(root: Path, shard: int) -> Path:
@@ -33,9 +63,10 @@ class CacheReader:
         self._transactions = 0
         self._idle = Condition()
         if meta["format"] == "random" and meta["backend"] == "lmdb":
-            # A row spans many pages. Readahead fetches them in few requests:
-            # cold 2 MB rows read about 9x faster on NFS than page by page.
-            self._env = lmdb.open(str(root), readonly=True, lock=False)
+            self._env = _acquire(root)
+            # Cancellation of to_thread(open_cache, ...) may leave a reader
+            # that never reaches the source's finally clause.
+            self._release = finalize(self, _release, self._env)
 
     def __len__(self) -> int:
         return len(self.entries)
@@ -58,8 +89,8 @@ class CacheReader:
                     f"{len(data)} of {size} bytes"
                 )
             source = io.BytesIO(data)
-        elif self._env is not None:
-            data = self._value(self._env, location)
+        elif self.meta.get("backend") == "lmdb":
+            data = self._value(location)
             if data is None:
                 raise KeyError(f"Missing LMDB key {location!r} in {self.root}")
             source = io.BytesIO(data)
@@ -71,10 +102,13 @@ class CacheReader:
             row.setdefault("key", row.pop("__key__"))
         return row
 
-    def _value(self, env: lmdb.Environment, key: str) -> bytes | None:
+    def _value(self, key: str) -> bytes | None:
         # Transactions run concurrently. A get that a cancelled
         # asyncio.to_thread left running must finish before close() unmaps.
         with self._idle:
+            env = self._env
+            if env is None:
+                raise lmdb.Error(f"LMDB reader for {self.root} is closed")
             self._transactions += 1
         try:
             with env.begin() as txn:
@@ -85,10 +119,11 @@ class CacheReader:
                 self._idle.notify_all()
 
     def close(self) -> None:
-        if self._env is not None:
-            with self._idle:
+        with self._idle:
+            if self._env is not None:
+                self._env = None
                 self._idle.wait_for(lambda: not self._transactions)
-                self._env.close()
+                self._release()
 
 
 def open_cache(path: str | Path) -> CacheReader:
@@ -118,6 +153,13 @@ if __name__ == "__main__":
             )
         writer.finish({})
         cache = open_cache(directory)
+        # The validation view closes while the training view stays live.
+        alias = Path(directory) / "alias"
+        alias.symlink_to(directory, target_is_directory=True)
+        preview = open_cache(alias)
+        assert preview.get(3)["key"] == "k03"
+        preview.close()
+        preview.close()
         with ThreadPoolExecutor(8) as pool:
             rows = list(pool.map(cache.get, range(64)))
         assert [int(row["x"][-1, -1]) for row in rows] == list(range(64))
@@ -128,6 +170,9 @@ if __name__ == "__main__":
             cache.close()
         errors = [read.exception() for read in reads]
         assert all(e is None or isinstance(e, lmdb.Error) for e in errors), errors
+        # The last close releases the path for a new independent environment.
+        with lmdb.open(directory, readonly=True, lock=False):
+            pass
         print(
             f"{errors.count(None)} gets before close, {len(errors) - errors.count(None)} after"
         )

@@ -137,7 +137,7 @@ class Steps(Entry):
         model = dynamics.dit.get()
         loss = None
         if self.validation is not None:
-            await self.validation.run(step, self._shared(data), start=True)
+            await self.validation.run(step, start=True)
         async with saves(self.checkpoint, model, plan, self.steps) as save:
             async for epoch, indices, end_epoch in self._batches(data, step):
                 await events.step(step)
@@ -163,16 +163,5 @@ class Steps(Entry):
                 report_update(step, self.steps, metrics)
                 await save(step)
                 if self.validation is not None:
-                    await self.validation.run(step, self._shared(data))
+                    await self.validation.run(step)
         return loss
-
-    def _shared(self, data: Reader) -> Reader | None:
-        """Reuse the prepared reader. LMDB allows only one handle per process."""
-        validation = self.validation
-        if (
-            validation is not None
-            and self.data.prepared
-            and validation.data == self.data
-        ):
-            return data
-        return None

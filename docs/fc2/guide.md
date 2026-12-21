@@ -113,7 +113,16 @@ uv run flow-control fc2 examples/fc2/validation.jsonc
 
 The [validation example](../../examples/fc2/validation.jsonc) reads cached conditions and enables the VAE only during previews. It sets `t5` and `clip` to `null` in the preset because the cache already contains the embeddings. For raw requests, `InlineSource` supplies JSON rows and defaults each key to its position. `prepare_inference_row` adds conditions while preserving extra row fields. Both paths use `initialize_latents` and `decode_output` on the selected processor. Each sample key gets the same initial noise across steps and variants. A preview runs after an optimizer update and writes one PNG per sample under `output/step_XXXXXXX/<variant>/`.
 
-For example, replace `validation.data` and `validation.processor` with the following fields to use a raw prompt. Place the two text encoders in the validation phase.
+`validation.every` counts optimizer updates for `steps` and prompt batches for rollout entries. Set `at_start: true` to include the starting or resumed weights. Set `same_seed: false` to vary the noise between steps while keeping it fixed across variants. Training and validation can read overlapping LMDB caches with independent source orders and `data.limit` settings.
+
+Rollout entries score previews with their rollout scorers by default. Set `validation.reward` to a scorer list to override them or to score previews under `steps`. Use `false` to skip scoring. The first listed variant logs its statistics under `val/` and each additional variant under `val/<variant>/`. The log step counts completed optimizer updates.
+
+FC1 drew each variant separately. FC2 draws them in one pass, so the timing and preview limit apply to the whole pass.
+
+- Under `profile/validation/`, `validating_elapsed_s` and `validating_items_per_s` cover all variants together. Each rank counts the samples it drew.
+- A numeric `log_images` caps previews sent to the run's sinks in alphabetical variant order, then by row index. With two rows and variants `["default", "base"]`, a limit of two reports both `base` images. Use `true` (the default) to compare every variant. The limit leaves the PNG files and reward statistics unchanged.
+
+Replace `validation.data` and `validation.processor` with the following fields to use a raw prompt. Place the two text encoders in the validation phase.
 
 ```jsonc
 {
