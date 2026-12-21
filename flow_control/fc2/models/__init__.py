@@ -19,6 +19,7 @@ BUILTINS = (
     "arch.qwen.base",
     "arch.qwen.edit",
     "arch.qwen.layered",
+    "arch.qwen21",
     "arch.cosmos3.base",
     "arch.flux3",
     "arch.longcat.base",
