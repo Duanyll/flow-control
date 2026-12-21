@@ -16,7 +16,10 @@ type DynamicDims = Mapping[str, Mapping[str, int]]
 
 class TorchCompileConfig(Config):
     """`torch.compile` of every block's forward. Only the family's `dynamic_dims`
-    are symbolic. Every other dimension specializes."""
+    are symbolic. Every other dimension specializes.
+
+    On a mesh, leave `collective_timeout_seconds` unset or allow enough time
+    for one rank to compile while its peers wait at the next collective."""
 
     backend: str = "inductor"
     mode: str | None = None
