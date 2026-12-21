@@ -103,6 +103,23 @@ class BaseRollouts(Entry, ABC):
             )
         return self
 
+    @model_validator(mode="after")
+    def check_validation_scorer(self) -> Self:
+        """`validation.reward` defaults to the program's scorers, which must
+        then exist."""
+        validation = self.validation
+        if validation is None or not validation.log_rewards:
+            return self
+        if validation.reward is None and not self.rollout.scorers:
+            program = getattr(self.rollout, "type", type(self.rollout).__name__)
+            raise ValueError(
+                "validation.reward defaults to rollout.reward, but the "
+                f"{program!r} program has no scorers; set "
+                "validation.reward to a scorer list, or to false to validate "
+                "without rewards."
+            )
+        return self
+
     def validate_actors(self, actors: Mapping[str, Actor]) -> None:
         policy = self.dynamics.dit.resolve(actors)
         self.dynamics.validate_policy(policy)
@@ -331,7 +348,9 @@ class BaseRollouts(Entry, ABC):
             state = {**state, **saved.get("dynamics", {})}
         validation = self.validation
         if validation is not None:
-            await validation.run(step, start=True, reward=self.rollout.scorers)
+            await validation.run(
+                step, start=True, reward=self.rollout.scorers, log_step=updates
+            )
         loss = None
         # Resume re-samples from the committed step. Pending scores and
         # prefetched candidates live only for the duration of this entry.
@@ -358,5 +377,7 @@ class BaseRollouts(Entry, ABC):
                 step += 1
                 await save(step, {"updates": updates, "dynamics": state})
                 if validation is not None:
-                    await validation.run(step, reward=self.rollout.scorers)
+                    await validation.run(
+                        step, reward=self.rollout.scorers, log_step=updates
+                    )
         return loss
