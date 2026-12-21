@@ -36,18 +36,20 @@ class Advantages:
 
     def __post_init__(self) -> None:
         w = self.loss_weights
-        if w is None:
-            return
-        if w.shape != self.values.shape:
+        if w is not None and w.shape != self.values.shape:
             raise ValueError(
                 "Advantages.loss_weights must hold one value per row; got shape "
                 f"{tuple(w.shape)} for {tuple(self.values.shape)} rows."
             )
-        if not ((w >= 0) & (w <= 1)).all():
+        if w is not None and not ((w >= 0) & (w <= 1)).all():
             raise ValueError(
                 "Advantages.loss_weights must lie in [0, 1]; got values in "
                 f"[{w.min().item():.4g}, {w.max().item():.4g}]."
             )
+        # Scalar clipping in GRPO can turn a NaN into the upper bound.
+        active = self.values if w is None else self.values[w > 0]
+        if not torch.isfinite(active).all():
+            raise ValueError("Non-finite advantage on a row with positive loss weight")
 
 
 class BaseAdvantageEstimator(Config, ABC):
@@ -168,6 +170,16 @@ if __name__ == "__main__":
     kept = torch.ones(G * K)
     kept[0] = 0
     assert Advantages(values, kept).loss_weights is kept
+    invalid = values.clone()
+    invalid[0] = torch.nan
+    Advantages(invalid, kept)  # The plan skips this row.
+    for loss_weights in (None, torch.ones_like(kept)):
+        try:
+            Advantages(invalid, loss_weights)
+        except ValueError as error:
+            assert "Non-finite advantage" in str(error)
+        else:
+            raise AssertionError("NaN must not reach advantage clipping")
     for bad in (torch.ones(G * K - 1), torch.full((G * K,), 2.0)):
         try:
             Advantages(values, bad)
