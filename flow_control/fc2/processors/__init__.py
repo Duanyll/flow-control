@@ -29,6 +29,7 @@ BUILTINS = (
     "presets.qwen",
     "presets.cosmos3",
     "presets.flux2",
+    "presets.flux2_kv",
     "presets.flux3",
     "presets.ideogram4",
     "presets.longcat",

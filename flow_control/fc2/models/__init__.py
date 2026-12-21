@@ -14,6 +14,7 @@ BUILTINS = (
     "arch.flux1.d_concat",
     "arch.flux1.n_concat",
     "arch.flux2.base",
+    "arch.flux2.kv",
     "arch.ideogram4",
     "arch.qwen.base",
     "arch.qwen.edit",
