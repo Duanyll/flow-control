@@ -10,10 +10,11 @@ from collections import deque
 from collections.abc import Callable, Coroutine
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, NamedTuple
+from typing import Any
 
 import torch
 
+from .telemetry import Label, active, detail
 from .world import World
 
 POLL_INTERVAL = 0.001  # seconds between checks for a completed host copy
@@ -23,16 +24,19 @@ class OpRejected(RuntimeError):
     """The target became unavailable before the device method started."""
 
 
-class _Request(NamedTuple):
+@dataclass(eq=False, slots=True)
+class _Request:
     order: int  # arrival number across every queue
     payload: Any
     future: asyncio.Future[Any]
+    published: float = 0.0
 
 
 @dataclass(eq=False)
 class _Queue:
     fn: Callable[[list[Any]], list[Any]]
     limit: int
+    label: Label | None
     pending: deque[_Request] = field(default_factory=deque)
     deadline: float | None = None  # set when the device first considers this batch
 
@@ -51,6 +55,7 @@ class DeviceQueue:
             torch.cuda.current_stream(device) if device.type == "cuda" else None
         )
         self._batch_wait = batch_wait_seconds
+        self._recorder = active.get()
         self._cv = threading.Condition()  # guards what the device thread waits on
         self._waiting: set[_Queue] = set()  # the queues that hold requests
         self._order = itertools.count()
@@ -93,7 +98,11 @@ class DeviceQueue:
         return task.result()
 
     def batched[Req, Res](
-        self, fn: Callable[[list[Req]], list[Res]], limit: int
+        self,
+        fn: Callable[[list[Req]], list[Res]],
+        limit: int,
+        actor: str = "",
+        method: str = "",
     ) -> Callable[[Req], asyncio.Future[Res]]:
         """Declare a batched device operation with its own first-in-first-out queue.
 
@@ -104,7 +113,10 @@ class DeviceQueue:
         """
         if limit < 1:
             raise ValueError(f"limit must be at least 1, got {limit}")
-        queue = _Queue(fn, limit)
+        label = (
+            Label("batch", actor, method, limit) if self._recorder and actor else None
+        )
+        queue = _Queue(fn, limit, label)
 
         def post(request: Req) -> asyncio.Future[Res]:
             if self._stopped:
@@ -128,6 +140,8 @@ class DeviceQueue:
     ) -> None:
         self._outstanding.discard(future)
         if future.cancelled():
+            if self._recorder and queue.label:
+                self._recorder.loop.stats[queue.label].counts["cancelled"] += 1
             # A cancelled request must not hold a batch slot until the timeout.
             with self._cv:
                 try:
@@ -141,10 +155,15 @@ class DeviceQueue:
     def _publish(self) -> None:
         # Make calls from the same set of ready tasks visible together. Even
         # a zero timeout cannot split a training microbatch between such posts.
+        window = self._recorder.loop if self._recorder else None
         with self._cv:
+            published = time.monotonic() if window and window.timing else 0.0
             for queue, request in self._outbox:
                 if request.future.cancelled():
                     continue
+                if window and queue.label:
+                    request.published = published
+                    window.stats[queue.label].counts["published"] += 1
                 queue.pending.append(request)
                 self._waiting.add(queue)
             self._outbox.clear()
@@ -163,9 +182,24 @@ class DeviceQueue:
     # ------------------------------- Device thread ------------------------------ #
 
     def _serve(self, loop: asyncio.AbstractEventLoop) -> None:
+        recorder = self._recorder
         while (taken := self._next()) is not None:
             queue, batch = taken
             batch = [request for request in batch if not request.future.cancelled()]
+            if recorder:
+                if recorder.rotate:
+                    recorder.rotate = False
+                    recorder.flush(recorder.device)
+                if queue.label:
+                    window = recorder.device
+                    size = len(taken[1])
+                    stats = window.take(
+                        queue.label,
+                        size,
+                        (row.published for row in taken[1]) if window.timing else None,
+                    )
+                    if size != len(batch):
+                        stats.counts["skipped"] += size - len(batch)
             if batch:
                 self._launch(loop, queue, batch)
             del taken, batch  # release payloads while waiting for the next op
@@ -189,7 +223,13 @@ class DeviceQueue:
                     ):
                         ready = queue
                 if ready is None:
+                    waiting = bool(self._waiting)
                     self._cv.wait(deadline - now if self._waiting else None)
+                    if self._recorder and self._recorder.device.timing:
+                        self._recorder.device.stats[Label("device")].elapsed(
+                            "batch_wait_us" if waiting else "idle_us",
+                            time.monotonic() - now,
+                        )
                     continue
                 count = min(ready.limit, len(ready.pending))
                 batch = [ready.pending.popleft() for _ in range(count)]
@@ -266,16 +306,17 @@ class DeviceQueue:
 
 async def host(tensor: torch.Tensor) -> torch.Tensor:
     """Read a detached value back without synchronizing the asyncio thread."""
-    tensor = tensor.detach()
-    if not tensor.is_cuda:
-        return tensor.cpu()
-    target = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
-    target.copy_(tensor, non_blocking=True)
-    event = torch.cuda.Event()
-    event.record(torch.cuda.current_stream(tensor.device))
-    while not event.query():
-        await asyncio.sleep(POLL_INTERVAL)
-    return target
+    with detail("host", name=tensor.device.type):
+        tensor = tensor.detach()
+        if not tensor.is_cuda:
+            return tensor.cpu()
+        target = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
+        target.copy_(tensor, non_blocking=True)
+        event = torch.cuda.Event()
+        event.record(torch.cuda.current_stream(tensor.device))
+        while not event.query():
+            await asyncio.sleep(POLL_INTERVAL)
+        return target
 
 
 def upload(tensor: torch.Tensor, device: torch.device) -> torch.Tensor:

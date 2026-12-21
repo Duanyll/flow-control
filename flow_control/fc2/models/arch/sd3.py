@@ -79,12 +79,14 @@ class SD3DiT(DenseDiT):
 
 if __name__ == "__main__":
     import asyncio
+    import json
+    from pathlib import Path
     from tempfile import TemporaryDirectory
 
     from diffusers import SD3Transformer2DModel
     from rich import print
 
-    from flow_control.fc2.runtime import ActorName, Binding, Entry, Runtime
+    from flow_control.fc2.runtime import ActorName, Binding, Entry, Runtime, Telemetry
 
     class _Check(Entry):
         policy: ActorName[SD3DiT] = Binding("policy", SD3DiT)
@@ -142,8 +144,19 @@ if __name__ == "__main__":
             actors={"policy": SD3DiT(loader=loader, micro_batch_size=4)},
             entry=_Check(),
             device="cpu",
-            batch_wait_seconds=1,
+            telemetry=Telemetry(output_dir=Path(directory), window_seconds=3600),
+            batch_wait_seconds=0.05,
         ).run()
+        # Compare the queue and the physical calls independently of the hook.
+        windows = (Path(directory) / "rank0.jsonl").read_text().splitlines()
+        counts = {
+            metric["kind"]: metric["histograms"]["rows"]["buckets"]
+            for line in windows
+            for metric in json.loads(line)["metrics"]
+            if "rows" in metric["histograms"]
+        }
+        assert counts["batch"] == {"4": 1, "1": 4}, counts
+        assert counts["forward"] == {"2": 1, "1": 6}, counts
         # The native call: BCHW latents of the portrait image, time in [0, 1000].
         native = SD3Transformer2DModel.from_pretrained(directory)(
             hidden_states=unpack(last["noisy_latents"], (6, 4), 2),

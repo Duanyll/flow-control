@@ -43,7 +43,7 @@ To compare candidates, replace `entry.rollout` in the NFT example with the follo
 
 Each candidate meets `opponents / 2` neighbors on either side of a random cycle, seeded per step and prompt, so here its two neighbors. Omit `opponents` for all pairs. With both orders enabled, the preference for A is `(p(A,B) + 1 - p(B,A)) / 2`. A candidate's win rate is `(0.5 + wins) / (games + 1)`: a tie with itself counts as half a game, so over all pairs it is the mean of the win matrix with 0.5 on the diagonal. The win rate precedes the optional pointwise columns. `VisionJudge.prepare` encodes each image once per group.
 
-A recorder in the context variable `reward_requests` of `rewards/base.py` stamps the reward requests of the prompt program it is set around (`on_submit` returns an index, `on_done` takes it). `score_all` records each scorer call and `preference` each judge order as one request, so a game with `swap_orders` is two. A custom program that calls a scorer or judge directly wraps the call in `recorded`. FC1 recorded only remote requests; FC2 records every call, including those an actor scorer serves from a local model.
+Enable [runtime timing](telemetry.md) to see one `score` span per scorer call and one `judge` span per judge order. A game with `swap_orders` makes two judge calls. The `rollout_wait` span measures how long training waits for unfinished prompt programs. This replaces FC2's `profile_dump` and per-request reward profiles. The `rollout_dump` option still writes scored rows.
 
 ## Custom programs
 

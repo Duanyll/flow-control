@@ -18,7 +18,15 @@ from torch import Tensor
 
 from flow_control.fc2.llm import LLMClient
 from flow_control.fc2.models.latents import pack, sample_posteriors, unpack
-from flow_control.fc2.runtime import ActorName, Binding, Config, Row, current, upload
+from flow_control.fc2.runtime import (
+    ActorName,
+    Binding,
+    Config,
+    Row,
+    current,
+    span,
+    upload,
+)
 from flow_control.utils.registry import Registry, RegistryUnion
 from flow_control.utils.resize import (
     ResolutionList,
@@ -265,6 +273,21 @@ class BaseProcessor(Config, ABC):
     @abstractmethod
     async def prepare_inference_row(self, row: Row) -> Row:
         """Build conditions from a raw request, without sampling the initial noise."""
+
+    async def prepare_row(self, row: Row, *, training: bool = False) -> Row:
+        """Measure a whole preparation once, including any nested tiles."""
+        with span("prepare"):
+            if training:
+                return await self.prepare_training_row(row)
+            return await self.prepare_inference_row(row)
+
+    def training_row(self, raw: Row, prepared: Row) -> Row:
+        """Keep row-level model conditions when dropping training inputs."""
+        return (
+            prepared
+            | raw.pick("guidance")
+            | {"key": raw["key"], "cost": self.cost(prepared)}
+        )
 
     def cost(self, row: Row) -> int:
         """Tokens of one forward on a prepared row. Tasks add what they append

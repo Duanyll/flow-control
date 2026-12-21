@@ -220,7 +220,6 @@ if __name__ == "__main__":
             advantages=Advantages(torch.zeros(5), loss_weights),
             keys=keys,
             policy_versions=[0] * 5,
-            payloads=[None],
         )
 
     async def collect(loss_weights: Tensor, **options: int) -> list[Update]:

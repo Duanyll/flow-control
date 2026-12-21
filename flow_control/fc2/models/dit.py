@@ -13,7 +13,8 @@ from pydantic import PositiveInt, field_validator, model_validator
 from torch import Tensor, nn
 from torch.distributed.device_mesh import DeviceMesh
 
-from flow_control.fc2.runtime import Row, op
+from flow_control.fc2.runtime import Row, observe_forward, op
+from flow_control.fc2.runtime.telemetry import active
 from flow_control.utils.logging import get_logger, warn_once
 from flow_control.utils.types import TorchDType
 from flow_control.utils.upcasting import cast_trainable_parameters
@@ -49,6 +50,12 @@ class Trajectory:
         self.entries: dict[
             tuple[Any, ...], tuple[int, tuple[Tensor, ...], dict[str, Any]]
         ] = {}
+
+
+class _Padding(Row):
+    """A synthetic input for a replica with no training row."""
+
+    __slots__ = ()
 
 
 class DiT(LearnableMixin):
@@ -281,7 +288,7 @@ class DiT(LearnableMixin):
             self.model.train(grad)
         with self.use_variant(variant), torch.set_grad_enabled(grad):
             return self.forward_batch(
-                [self._padding() if row is None else row for row in rows]
+                [_Padding(self._padding()) if row is None else row for row in rows]
             )
 
     def cache(self, row: Row, *anchors: Tensor) -> dict[str, Any] | None:
@@ -331,7 +338,8 @@ class DenseDiT(DiT):
 
     @abstractmethod
     def _predict(self, rows: list[Row], x: Tensor, sigma: Tensor) -> Tensor:
-        """Evaluate one dense batch. Sigma is in fp32, x in the model dtype."""
+        """Return one velocity per physical input. A family grouping by identity
+        may evaluate a repeated row once. Sigma is fp32, x in the model dtype."""
 
     def forward_batch(self, rows: list[Row]) -> list[Tensor]:
         groups = [list(group) for _, group in groupby(rows, key=self._layout)]
@@ -354,7 +362,29 @@ class DenseDiT(DiT):
             if self._tail is not None and torch.is_grad_enabled():
                 x = x + self._tail.to(dtype)
             with autocast:
-                y = self._predict(batch, x, sigmas(batch, x.device)).float()
+                y = self._predict(batch, x, sigmas(batch, x.device))
+            if active.get() is not None:
+                padding = (
+                    1
+                    if i >= len(groups)
+                    else sum(isinstance(row, _Padding) for row in batch)
+                )
+                observe_forward(
+                    self,
+                    y.shape[0],
+                    variant=self.active_variant,
+                    grad=torch.is_grad_enabled(),
+                    padding=padding,
+                    group_rows=len(batch),
+                )
+            if y.shape[0] != len(batch):
+                # Identity groups can serve repeated requests from one forward.
+                if y.shape[0] != 1 or not all(row is batch[0] for row in batch):
+                    raise ValueError(
+                        f"{self.name} returned {y.shape[0]} velocities for {len(batch)} rows"
+                    )
+                y = y.expand(len(batch), -1, -1)
+            y = y.float()
             if sharded and torch.is_grad_enabled():
                 # Keep every rank's backward in reverse launch order. An empty
                 # sum is zero even if the padding output would have been NaN.

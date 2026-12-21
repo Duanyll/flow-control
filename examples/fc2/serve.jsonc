@@ -1,0 +1,38 @@
+{
+  "$schema": "../../schema/fc2.schema.json",
+  // Single GPU, FLUX.1-dev. Keep the text encoders, VAE and policy resident.
+  "actors": {
+    "t5": "t5",
+    "clip": "clip",
+    "vae": "flux1_vae",
+    "policy": {"type": "flux1", "micro_batch_size": 2}
+  },
+  "telemetry": {"output_dir": "runs/fc2/serve/telemetry", "timing": {}},
+  "entry": {
+    "type": "serve",
+    "host": "127.0.0.1",
+    "port": 8000,
+    "concurrency": 2,
+    "recipes": {
+      "draft": {
+        "generation": {
+          "processor": {"task": "t2i", "preset": "flux1"},
+          "sampling": {"dit": "policy", "sampler": {"type": "grid", "steps": 12}}
+        },
+        "defaults": {"guidance": 3.0}
+      },
+      "final": {
+        "generation": {
+          "processor": {"task": "t2i", "preset": "flux1"},
+          "sampling": {"dit": "policy", "sampler": {"type": "grid", "steps": 28}}
+        }
+      }
+    },
+    "default_model": "studio",
+    "models": {
+      "studio": {
+        "generations": {"auto": "final", "low": "draft", "medium": "final", "high": "final"}
+      }
+    }
+  }
+}

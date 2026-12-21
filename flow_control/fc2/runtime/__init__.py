@@ -15,6 +15,7 @@ from .operations import op, rpc
 from .row import Row
 from .runtime import Placement, Runtime, switch
 from .stream import for_each
+from .telemetry import Telemetry, observe_forward, span
 from .world import Mesh
 
 __all__ = [
@@ -32,6 +33,9 @@ __all__ = [
     "rpc",
     "Row",
     "Runtime",
+    "Telemetry",
+    "observe_forward",
+    "span",
     "Placement",
     "host",
     "switch",

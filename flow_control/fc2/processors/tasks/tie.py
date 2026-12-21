@@ -144,7 +144,7 @@ class TIEProcessor(BaseProcessor):
             "image_size": size,
             "clean_latents": clean.result(),
         }
-        return prepared | {"key": row["key"], "cost": self.cost(prepared)}
+        return self.training_row(row, prepared)
 
     async def prepare_inference_row(self, row: Row) -> Row:
         """Without `image_size`, the first reference fit to the preset's

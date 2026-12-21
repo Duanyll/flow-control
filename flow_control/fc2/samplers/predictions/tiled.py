@@ -21,7 +21,7 @@ from .model import ModelPrediction
 
 WHOLE_IMAGE = ("tiling", "tiles", "model_image_size", "clean_latents")
 """Fields of a tiled row that describe the whole image, not one tile."""
-POINT = (*STEP_KEYS, "generator", "trajectory")
+POINT = (*STEP_KEYS, "generator", "trajectory", "guidance")
 """Fields a tile takes from the row at every call."""
 
 
@@ -64,7 +64,7 @@ class TiledPrediction(BasePrediction):
             )
             point = row.pick(*POINT)
             tiles = [
-                source.without(*WHOLE_IMAGE)
+                source.without(*WHOLE_IMAGE, "guidance")
                 | point
                 | {
                     "image_size": (spec.height * stride, spec.width * stride),
@@ -101,12 +101,14 @@ if __name__ == "__main__":
 
     async def velocity(row: Row, /, *, variant: str = "default") -> Tensor:
         calls.append(tuple(row["image_size"]))
+        assert row["guidance"] == 2.5
         return 2 * row["noisy_latents"] + row["prompt_embeds"]
 
     x = torch.linspace(-3, 3, 36).reshape(1, 36, 1)
     tiling = {"tile_size": 4, "overlap": 2, "stride": 1}
     shared = Row(
         noisy_latents=x,
+        guidance=2.5,
         image_size=(6, 6),
         prompt_embeds=torch.tensor(7.0),
         tiling=tiling,

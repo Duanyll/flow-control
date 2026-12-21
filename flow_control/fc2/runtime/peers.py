@@ -19,6 +19,7 @@ from .actors import current
 from .device import host
 from .operations import receive
 from .row import Row
+from .telemetry import detail
 
 
 def _pack(x: Any, tensors: dict[str, torch.Tensor]) -> Any:
@@ -175,6 +176,14 @@ class Peers:
 
     async def request(self, rank: int, method: str, *args: Any) -> Any:
         """Cancelling the caller cancels the handler and waits for it to unwind."""
+        with (
+            detail("rpc", args[0], args[1])
+            if method == "rpc"
+            else detail("control", name=method)
+        ):
+            return await self._request(rank, method, args)
+
+    async def _request(self, rank: int, method: str, args: tuple) -> Any:
         if rank == current().world.rank:
             return await self.handlers[method](*args)
         link = self._links[rank]

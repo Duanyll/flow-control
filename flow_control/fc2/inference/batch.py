@@ -62,7 +62,7 @@ class BatchGeneration(Generation):
     async def prepare(self, raw: Row) -> Row:
         """A raw request as a prepared row: its own fields beside the
         conditions, which win, and the `cost` a cache would record."""
-        prepared = raw | await self.processor.prepare_inference_row(raw)
+        prepared = raw | await self.processor.prepare_row(raw)
         return prepared | {"cost": self.processor.cost(prepared)}
 
     async def generate(

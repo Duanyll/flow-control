@@ -13,6 +13,7 @@ from flow_control.fc2.runtime import Row, actor_registry
 
 from ...dit import DenseDiT, collate
 from ...loader import ModelLoader
+from ..flux import guidance
 
 STRIDE = 16
 """Pixels per token side: the VAE's factor 8 and 2x2 packing."""
@@ -59,7 +60,14 @@ class Flux2DiT(DenseDiT):
         "time_scale",
     }
     condition_keys: ClassVar[frozenset[str]] = frozenset(
-        {"prompt_embeds", "reference_latents", "reference_sizes", "txt_ids", "img_ids"}
+        {
+            "guidance",
+            "prompt_embeds",
+            "reference_latents",
+            "reference_sizes",
+            "txt_ids",
+            "img_ids",
+        }
     )
     dynamic_dims: ClassVar[dict[str, dict[str, int]]] = {
         # The text is padded to a fixed length; image and reference tokens vary.
@@ -135,11 +143,12 @@ class Flux2DiT(DenseDiT):
         txt_ids = first.get("txt_ids")
         if txt_ids is None:
             txt_ids = text_ids(text.shape[1], x.device)
-        guided = cast(Any, model).config["guidance_embeds"]
         output = model(
             hidden_states=hidden,
             timestep=sigma.to(dtype),
-            guidance=x.new_full((len(rows),), self.guidance) if guided else None,
+            guidance=guidance(
+                rows, x, self.guidance, cast(Any, model).config["guidance_embeds"]
+            ),
             encoder_hidden_states=text,
             txt_ids=txt_ids,
             img_ids=img_ids,
@@ -155,6 +164,7 @@ if __name__ == "__main__":
     from diffusers import Flux2Transformer2DModel
     from rich import print
 
+    from flow_control.fc2.models.sampling import Sampling
     from flow_control.fc2.runtime import ActorName, Binding, Entry, Runtime
 
     # The klein layout of a 2 x 3 image and a 3 x 2 reference.
@@ -226,6 +236,24 @@ if __name__ == "__main__":
             pair = await asyncio.gather(actor.velocity(explicit), actor.velocity(moved))
             assert shapes == [(1, 14), (1, 14)], shapes
             assert not torch.allclose(*pair)
+
+            # Project as for an RPC. Distinct overrides and an omitted value
+            # share a forward, then the next row still gets the actor default.
+            sampling = Sampling(dit=self.policy)
+            seen: list[Tensor] = []
+            actor.model.register_forward_pre_hook(
+                lambda module, args, kwargs: seen.append(kwargs["guidance"]),
+                with_kwargs=True,
+            )
+            mixed = [base, *(base | {"guidance": g} for g in (0, 1.5, 3))]
+            projected = [sampling.project(row)[0] for row in mixed]
+            batch = await asyncio.gather(*map(actor.velocity, projected))
+            torch.testing.assert_close(await actor.velocity(base), batch[0])
+            assert [g.tolist() for g in seen] == [
+                [actor.guidance, 0, 1.5, 3],
+                [actor.guidance],
+            ]
+            assert not torch.allclose(batch[0], batch[1])
 
     with TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         with torch.random.fork_rng(devices=[]):

@@ -18,10 +18,10 @@ from flow_control.utils.logging import console, dump_if_failed, get_logger
 
 logger = get_logger(__name__)
 
-INFERENCE_KEPT = ("key", "cost", "image_size", "num_layers")
+INFERENCE_KEPT = ("key", "cost", "image_size", "num_layers", "guidance")
 """Fields an inference row stores even when a task passes the source row's value
 through: the cache index reads key, cost and image_size, and sampling reads
-image_size and qwen_layered's num_layers."""
+image_size, guidance and qwen_layered's num_layers."""
 
 
 @contextmanager
@@ -66,14 +66,13 @@ class Preprocess(Entry):
 
     async def process(self, raw: Row) -> Row:
         """What the cache stores of a decoded source row."""
-        if self.processing_mode == "training":
-            prepared = await self.processor.prepare_training_row(raw)
-        else:
-            prepared = await self.processor.prepare_inference_row(raw)
+        training = self.processing_mode == "training"
+        prepared = await self.processor.prepare_row(raw, training=training)
+        if not training:
             prepared = prepared | {"cost": self.processor.cost(prepared)}
         if self.save_extra:
             return raw | prepared
-        if self.processing_mode == "training":
+        if training:
             return prepared
         # An inference row carries the request's own fields along. Keep what
         # the processor added or replaced.
@@ -193,7 +192,12 @@ if __name__ == "__main__":
                     "data": [
                         {"key": "a", "clean_image": "0.png", "prompt": "tok, a cat"},
                         {"key": "a", "clean_image": "1.png", "prompt": "a dog"},
-                        {"key": "c", "clean_image": "2.png", "prompt": "a mug"},
+                        {
+                            "key": "c",
+                            "clean_image": "2.png",
+                            "prompt": "a mug",
+                            "guidance": 0,
+                        },
                     ],
                 },
                 "processor": TextToImageProcessor(
@@ -245,6 +249,7 @@ if __name__ == "__main__":
             "clean_latents",
         }
         assert rows[0]["cost"] == 16 * 24 // 4 + len("tok, a cat")
+        assert rows[2]["guidance"] == 0
         # With the source fields beside them, prepared values still win.
         extra = stored(directory, "extra", reassign_keys=True, save_extra=True)
         assert extra[1]["prompt"] == "tok, a dog"
@@ -260,6 +265,7 @@ if __name__ == "__main__":
         assert set(rows[1]) == set(rows[0]) | {"prompt"}
         assert rows[1]["prompt"] == "tok, a dog" and rows[1]["image_size"] == (8, 8)
         assert rows[1]["cost"] == 16 + len("tok, a dog")
+        assert rows[2]["guidance"] == 0
         rows = stored(
             directory,
             "inference-extra",

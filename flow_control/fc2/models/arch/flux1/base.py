@@ -13,6 +13,7 @@ from flow_control.fc2.runtime import Row, actor_registry
 from ...dit import DenseDiT, collate
 from ...loader import ModelLoader
 from ...slots import Targets
+from ..flux import guidance
 
 _LORA_TARGETS = (
     "attn.to_k",
@@ -67,7 +68,7 @@ class Flux1DiT(DenseDiT):
     runtime_fields: ClassVar[frozenset[str]] = DenseDiT.runtime_fields | {"guidance"}
     lora_target_modules: ClassVar[Targets] = _LORA_TARGETS
     condition_keys: ClassVar[frozenset[str]] = frozenset(
-        {"prompt_embeds", "pooled_prompt_embeds", "txt_ids", "img_ids"}
+        {"guidance", "prompt_embeds", "pooled_prompt_embeds", "txt_ids", "img_ids"}
     )
 
     def _layout(self, row: Row) -> tuple:
@@ -127,12 +128,10 @@ class Flux1DiT(DenseDiT):
                     f"{len(img_ids)} image tokens, the forward has {hidden.shape[1]}"
                 )
 
-        guided = model.config["guidance_embeds"]
-        guidance = x.new_full((len(rows),), self.guidance) if guided else None
         output = model(
             hidden_states=hidden,
             timestep=sigma.to(dtype),
-            guidance=guidance,
+            guidance=guidance(rows, x, self.guidance, model.config["guidance_embeds"]),
             pooled_projections=collate(rows, "pooled_prompt_embeds", dtype),
             encoder_hidden_states=text,
             txt_ids=txt_ids.to(dtype=dtype),

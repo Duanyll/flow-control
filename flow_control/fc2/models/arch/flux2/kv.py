@@ -10,6 +10,7 @@ from torch import Tensor, nn
 from flow_control.fc2.runtime import Row, actor_registry
 
 from ...loader import ModelLoader
+from ..flux import guidance
 from .base import Flux2DiT, image_ids, text_ids
 
 
@@ -91,11 +92,12 @@ class Flux2KVDiT(Flux2DiT):
         txt_ids = row.get("txt_ids")
         if txt_ids is None:
             txt_ids = text_ids(text.shape[1], device)
-        guided = cast(Any, model).config["guidance_embeds"]
         output = model(
             hidden_states=hidden,
             timestep=sigma[:1].to(dtype),
-            guidance=x.new_full((1,), self.guidance) if guided else None,
+            guidance=guidance(
+                [row], x, self.guidance, cast(Any, model).config["guidance_embeds"]
+            ),
             encoder_hidden_states=text,
             txt_ids=txt_ids,
             img_ids=ids,
@@ -106,8 +108,7 @@ class Flux2KVDiT(Flux2DiT):
         )
         if kept is not None and mode == "extract":
             kept["kv"] = output[1]
-        # Rows share a forward only when they are one and the same row.
-        return output[0].expand(len(rows), -1, -1)
+        return output[0]
 
 
 if __name__ == "__main__":
@@ -167,6 +168,10 @@ if __name__ == "__main__":
             actor = self.policy.get()
             point = row | {"sigma": 0.6}
             alone = await actor.velocity(point)
+            # The klein weights have no guidance embedding.
+            torch.testing.assert_close(
+                await actor.velocity(point | {"guidance": 0}), alone
+            )
             forwards.clear()
             kept = point | {"trajectory": Trajectory()}
             swapped = kept | {

@@ -142,8 +142,7 @@ class Cosmos3DiT(DenseDiT):
             vision_noisy_frame_indexes=[sequence.noisy_frame_indexes],
         )
         velocity = pack(rearrange(prediction, "1 c 1 h w -> 1 c h w"), PATCH)
-        # Rows share a forward only when they are one and the same row.
-        return velocity.expand(len(rows), -1, -1)
+        return velocity
 
     def _transformer(
         self, row: Row, sequence: Cosmos3Pack, **vision: Any
@@ -161,13 +160,15 @@ class Cosmos3DiT(DenseDiT):
 
 if __name__ == "__main__":
     import asyncio
+    import json
+    from pathlib import Path
     from tempfile import TemporaryDirectory
 
     from diffusers import Cosmos3OmniTransformer
     from rich import print
 
     from flow_control.fc2.models import dit as package
-    from flow_control.fc2.runtime import ActorName, Binding, Entry, Runtime
+    from flow_control.fc2.runtime import ActorName, Binding, Entry, Runtime, Telemetry
 
     class _Check(Entry):
         policy: ActorName[package.DiT] = Binding("policy", package.DiT)
@@ -237,8 +238,18 @@ if __name__ == "__main__":
             actors={"policy": actor},
             entry=_Check(),
             device="cpu",
-            batch_wait_seconds=0.5,
+            batch_wait_seconds=0.05,
+            telemetry=Telemetry(output_dir=Path(directory), window_seconds=3600),
         ).run()
+        report = (Path(directory) / "rank0.jsonl").read_text()
+        forwards = next(
+            metric["histograms"]
+            for line in report.splitlines()
+            for metric in json.loads(line)["metrics"]
+            if metric["kind"] == "forward"
+        )
+        assert forwards["group_rows"]["buckets"] == {"1": 8, "2": 1}
+        assert forwards["rows"]["buckets"] == {"1": 9}
     print(
         "[green]cosmos3: skeleton layout, gen-expert LoRA, one row per forward[/green]"
     )

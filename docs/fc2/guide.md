@@ -4,6 +4,8 @@
 
 See the [runtime](runtime.md) for actors, device methods, calls between ranks and their contracts, the [design decisions](decisions.md) for state ownership and recovery guarantees, and [rollout training](rollouts.md) for Bulk, Lookahead, NFT and GRPO.
 
+See [image serving](serving.md) for native and OpenAI Images requests and [runtime telemetry](telemetry.md) for low-overhead counts, batch sizes and timings.
+
 ## FLUX.1 LoRA SFT
 
 Run from the repository root with access to `black-forest-labs/FLUX.1-dev`. The [examples](../../examples/fc2/) use two captioned images and 256 × 256 crops.

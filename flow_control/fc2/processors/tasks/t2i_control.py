@@ -41,7 +41,7 @@ class TextToImageControlProcessor(BaseProcessor):
             "clean_latents": clean.result(),
             "control_latents": latents.result(),
         }
-        return prepared | {"key": row["key"], "cost": self.cost(prepared)}
+        return self.training_row(row, prepared)
 
     async def prepare_inference_row(self, row: Row) -> Row:
         """The control image decides the size. The row keeps it resized."""

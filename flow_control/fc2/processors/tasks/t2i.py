@@ -54,7 +54,7 @@ class TextToImageProcessor(BaseProcessor):
             "image_size": (image.shape[2], image.shape[3]),
             "clean_latents": latents.result(),
         }
-        return prepared | {"key": row["key"], "cost": self.cost(prepared)}
+        return self.training_row(row, prepared)
 
     async def prepare_inference_row(self, row: Row) -> Row:
         require(row, "prompt")

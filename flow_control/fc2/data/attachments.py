@@ -36,6 +36,7 @@ FIELDS: dict[str, Kind] = {
     "layer_images": "images",
     "image_size": "json",
     "num_layers": "json",
+    "guidance": "json",
     "tiles": "rows",
 }
 

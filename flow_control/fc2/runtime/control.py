@@ -1,6 +1,7 @@
 """One rank orders everything that several ranks must see in the same sequence."""
 
 import asyncio
+import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Hashable
 from dataclasses import dataclass, field
@@ -13,6 +14,7 @@ from torch import Tensor
 from .actors import Actor, current, require_entry
 from .peers import settled
 from .row import map_tensors
+from .telemetry import Label, active
 from .world import Ranks
 
 type Key = tuple[str, str, Hashable]
@@ -31,6 +33,8 @@ class _Batch:
     number: int
     rows: list[Any] = field(default_factory=list)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
+    arrivals: list[float] | None = None
+    proposed: float | None = None
     result: asyncio.Future[list[Any]] = field(
         default_factory=lambda: asyncio.get_running_loop().create_future()
     )
@@ -236,28 +240,47 @@ class Control:
         batch = pending[-1]
         index = len(batch.rows)
         batch.rows.append(item)
+        recorder = active.get()
+        if recorder:
+            window = recorder.loop
+            label = Label("sharded", actor.name, method, size)
+            window.stats[label].counts["submitted"] += 1
+            if window.timing:
+                if batch.arrivals is None:
+                    batch.arrivals = []
+                batch.arrivals.append(time.monotonic())
         if len(batch.rows) == size:
             batch.ready.set()
         if index == 0:
             # Announce the batch even if this caller disappears.
-            async def propose() -> None:
-                try:
-                    if not batch.ready.is_set() and rt.batch_wait_seconds:
-                        try:
-                            async with asyncio.timeout(rt.batch_wait_seconds):
-                                await batch.ready.wait()
-                        except TimeoutError:
-                            pass
-                    await rt.peers.request(
-                        self._hub, "order", spec, rt.world.rank, batch.number
-                    )
-                except Exception as e:
-                    if not batch.result.done():
-                        batch.result.set_exception(e)
-
-            rt.peers.start(propose())
+            rt.peers.start(self._propose(spec, batch))
         # A cancelled caller leaves its row in the batch its peers will join.
-        return (await asyncio.shield(batch.result))[index]
+        try:
+            return (await asyncio.shield(batch.result))[index]
+        except asyncio.CancelledError:
+            if recorder:
+                recorder.loop.stats[Label("sharded", actor.name, method, size)].counts[
+                    "cancelled"
+                ] += 1
+            raise
+
+    async def _propose(self, spec: Key, batch: _Batch) -> None:
+        rt = current()
+        try:
+            if not batch.ready.is_set() and rt.batch_wait_seconds:
+                try:
+                    async with asyncio.timeout(rt.batch_wait_seconds):
+                        await batch.ready.wait()
+                except TimeoutError:
+                    pass
+            if batch.arrivals is not None:
+                batch.proposed = time.monotonic()
+            await rt.peers.request(
+                self._hub, "order", spec, rt.world.rank, batch.number
+            )
+        except Exception as e:
+            if not batch.result.done():
+                batch.result.set_exception(e)
 
     async def _order(self, spec: Key, rank: int, number: int) -> None:
         """A launch can consume batches whose announcements are still in transit."""
@@ -281,11 +304,20 @@ class Control:
         rt = current()
         name, method, key = spec
         actor = rt.actors[name]
-        fn, _ = getattr(type(actor), method).__fc2_sharded__
+        fn, limit = getattr(type(actor), method).__fc2_sharded__
         pending = self._pending[spec]
         batch = pending.popleft() if pending else None
         if batch:
             batch.ready.set()
+        if recorder := active.get():
+            size = getattr(actor, limit) if isinstance(limit, str) else limit
+            stats = recorder.loop.take(
+                Label("sharded", name, method, size),
+                len(batch.rows) if batch else 0,
+                batch.arrivals if batch else None,
+            )
+            if batch and batch.proposed is not None:
+                stats.elapsed("align_us", time.monotonic() - batch.proposed)
         launched = rt.queue.submit(fn, actor, key, batch.rows if batch else [])
         launched.add_done_callback(partial(_settle, batch))
         rt.peers.post(

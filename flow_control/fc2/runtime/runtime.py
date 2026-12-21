@@ -6,7 +6,7 @@ import asyncio
 import inspect
 import os
 from collections.abc import AsyncGenerator, Callable
-from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, nullcontext
 from typing import Any, Literal, Self
 
 import torch
@@ -27,6 +27,7 @@ from .control import Control
 from .device import DeviceQueue
 from .operations import dispatch, world_ops
 from .peers import Peers, decode_arguments, encode_arguments
+from .telemetry import Recorder, Telemetry, active
 from .world import Mesh, Ranks, World
 
 # Switch, exit or a qualified function name, plus its payload.
@@ -55,6 +56,7 @@ class Runtime(Config):
     entry: EntrySpec
     device: Literal["cpu", "cuda", "auto"] = "auto"
     batch_wait_seconds: float = Field(default=0.001, ge=0, allow_inf_nan=False)
+    telemetry: Telemetry | None = None
     collective_timeout_seconds: float | None = Field(
         default=None, gt=0, allow_inf_nan=False
     )
@@ -346,6 +348,8 @@ class Runtime(Config):
     async def _serve(self) -> Any:
         async with AsyncExitStack() as self._resources:
             try:
+                if (recorder := active.get()) is not None:
+                    recorder.schedule()
                 self._exit = asyncio.Event()
                 self.control.open()
                 self.control.listen("world", self._decided)
@@ -401,11 +405,16 @@ class Runtime(Config):
         token = _current.set(self)
         try:
             self.world.open()
-            self._queue = DeviceQueue(self.world, self.batch_wait_seconds)
-            try:
-                return self.queue.run(self._serve())
-            finally:
-                self._close()
+            with (
+                Recorder(self.telemetry, self.world.rank).recording()
+                if self.telemetry is not None
+                else nullcontext()
+            ):
+                self._queue = DeviceQueue(self.world, self.batch_wait_seconds)
+                try:
+                    return self.queue.run(self._serve())
+                finally:
+                    self._close()
         finally:
             self.world.close()
             self._cursor.clear()

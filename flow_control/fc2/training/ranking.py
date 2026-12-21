@@ -1,7 +1,6 @@
 """Exchange only the small columns needed to rank a variable number of rows."""
 
 from dataclasses import dataclass
-from typing import Any
 
 import torch
 from torch import Tensor
@@ -27,8 +26,6 @@ class Ranking:
     """The `key` of every row of `batch`."""
     policy_versions: list[int]
     """The `policy_version` of every row of `batch`."""
-    payloads: list[Any]
-    """What each entry passed as `payload`, in entry order."""
 
     @property
     def loss_weights(self) -> Tensor:
@@ -37,14 +34,8 @@ class Ranking:
         return torch.ones(len(self.keys)) if weights is None else weights
 
 
-async def rank_rows(
-    program: BaseRolloutProgram, rows: list[Row], payload: Any = None
-) -> Ranking:
-    """Rank the rows every entry's prompt programs returned. Every entry calls.
-
-    `payload` is a host value of this entry that the others read beside the
-    batch, such as its reward profile. It travels in the same exchange.
-    """
+async def rank_rows(program: BaseRolloutProgram, rows: list[Row]) -> Ranking:
+    """Rank the rows every entry's prompt programs returned. Every entry calls."""
     entries = current().world.entries
     fields = program.advantage_fields
     weights = program.weights
@@ -66,7 +57,6 @@ async def rank_rows(
             "table": torch.tensor(columns, dtype=torch.float32).reshape(-1, width),
             "keys": [row["key"] for row in rows],
             "policy_versions": [row["policy_version"] for row in rows],
-            "payload": payload,
         },
     )
     counts = [len(part["table"]) for part in parts]
@@ -107,7 +97,6 @@ async def rank_rows(
         advantages=result,
         keys=[key for part in parts for key in part["keys"]],
         policy_versions=[v for part in parts for v in part["policy_versions"]],
-        payloads=[part["payload"] for part in parts],
     )
 
 
@@ -147,7 +136,7 @@ if __name__ == "__main__":
         type: Literal["ranking-check"] = "ranking-check"
 
         async def main(self) -> None:
-            ranking = await rank_rows(program, rows, {"waited": 1.5})
+            ranking = await rank_rows(program, rows)
             # Rows 1 and 4 have weight 0. They stay, with every count and column.
             assert ranking.counts == [5] and len(ranking.rows) == 5
             assert ranking.loss_weights.tolist() == [0.5, 0.0, 1.0, 1.0, 0.0]
@@ -162,7 +151,6 @@ if __name__ == "__main__":
             assert ranking.batch.prompt_ids.tolist() == [0, 0, 1, 1, 2]
             assert ranking.keys == ["k0", "k1", "k2", "k3", "k4"]
             assert ranking.policy_versions == [3] * 5
-            assert ranking.payloads == [{"waited": 1.5}]
 
             # Without loss weights from the estimator every row counts fully.
             plain = SimpleNamespace(
@@ -173,7 +161,6 @@ if __name__ == "__main__":
             ranking = await rank_rows(cast(BaseRolloutProgram, plain), rows)
             assert ranking.loss_weights.tolist() == [1.0] * 5
             assert all(r["loss_weight"] == 1.0 for r in ranking.rows)
-            assert ranking.payloads == [None]
 
     Runtime(device="cpu", entry=_Check()).run()
-    print("[green]zero-weight rows stay ranked; keys, versions and payloads ok[/green]")
+    print("[green]zero-weight rows stay ranked; keys and versions ok[/green]")

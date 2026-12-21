@@ -79,7 +79,7 @@ class InpaintProcessor(BaseProcessor):
                 "inpaint_latents": source.result(),
             }
         )
-        return prepared | {"key": row["key"], "cost": self.cost(prepared)}
+        return self.training_row(row, prepared)
 
     async def prepare_inference_row(self, row: Row) -> Row:
         """The source image decides the size. The row keeps it resized."""

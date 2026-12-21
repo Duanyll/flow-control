@@ -171,8 +171,7 @@ class QwenImage21DiT(DenseDiT):
         )[0]
         if kept is not None and mode == "extract":
             kept["kv"] = kv
-        # Rows share a forward only when they are one and the same row.
-        return output[:, -tokens:].expand(len(rows), -1, -1)
+        return output[:, -tokens:]
 
 
 if __name__ == "__main__":

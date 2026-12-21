@@ -9,7 +9,7 @@ from torch import Tensor
 from flow_control.fc2.models import Sampling
 from flow_control.fc2.processors import Processor
 from flow_control.fc2.rewards import BaseScorer, Scorers, score_all
-from flow_control.fc2.runtime import Config, Row
+from flow_control.fc2.runtime import Config, Row, span
 
 
 class Generation(Config):
@@ -67,8 +67,10 @@ class Generation(Config):
         request = self.processor.initialize_latents(row, seed) | {
             "sampling_seed": sampling_seed
         }
-        result = await sampling(request)
-        decoded = await self.processor.decode_output(result["latents"], row)
+        with span("sample"):
+            result = await sampling(request)
+        with span("decode"):
+            decoded = await self.processor.decode_output(result["latents"], row)
         endpoint = {"clean_latents": result["latents"], "sigmas": result["sigmas"]}
         return row | endpoint | decoded, decoded
 

@@ -4,8 +4,8 @@ import asyncio
 import random
 from itertools import combinations
 
-from flow_control.fc2.rewards import BaseJudge, recorded
-from flow_control.fc2.runtime import Row
+from flow_control.fc2.rewards import BaseJudge
+from flow_control.fc2.runtime import Row, span
 
 
 def schedule(count: int, opponents: int | None, seed: int) -> list[tuple[int, int]]:
@@ -29,13 +29,17 @@ async def preference(
     judge: BaseJudge, a: Row, b: Row, swap_orders: bool = True
 ) -> float:
     """P(a over b). `swap_orders` asks both orders and folds them as
-    `(p(a, b) + 1 - p(b, a)) / 2`, which cancels a position bias. Each order
-    is one recorded request."""
+    `(p(a, b) + 1 - p(b, a)) / 2`, which cancels a position bias."""
+
+    async def ask(left: Row, right: Row) -> float:
+        with span("judge", type(judge).__name__):
+            return await judge.judge(left, right)
+
     if not swap_orders:
-        return await recorded(judge.judge(a, b))
+        return await ask(a, b)
     async with asyncio.TaskGroup() as tasks:
-        ab = tasks.create_task(recorded(judge.judge(a, b)))
-        ba = tasks.create_task(recorded(judge.judge(b, a)))
+        ab = tasks.create_task(ask(a, b))
+        ba = tasks.create_task(ask(b, a))
     return (ab.result() + 1 - ba.result()) / 2
 
 
@@ -74,8 +78,6 @@ if __name__ == "__main__":
 
     from rich import print
 
-    from flow_control.fc2.rewards import reward_requests
-
     class _Biased(BaseJudge):
         """`0.5 + (q_a - q_b) / 2` on the rows' quality, plus `bias` for the first."""
 
@@ -84,17 +86,6 @@ if __name__ == "__main__":
 
         async def judge(self, a: Row, b: Row) -> float:
             return 0.5 + (a["quality"] - b["quality"]) / 2 + self.bias
-
-    class _Count:
-        def __init__(self) -> None:
-            self.done: list[bool] = []
-
-        def on_submit(self) -> int:
-            self.done.append(False)
-            return len(self.done) - 1
-
-        def on_done(self, index: int) -> None:
-            self.done[index] = True
 
     # schedule: `opponents` distinct opponents per member, every pair once.
     for opponents in (2, 4):
@@ -110,12 +101,9 @@ if __name__ == "__main__":
     async def main() -> None:
         judge = _Biased()
         lo, hi = Row(quality=0.2), Row(quality=0.8)
-        count = _Count()
-        reward_requests.set(count)
         # Both orders fold the position bias out; one order keeps it.
         assert abs(await preference(judge, lo, hi) - 0.2) < 1e-9
         assert abs(await preference(judge, lo, hi, swap_orders=False) - 0.3) < 1e-9
-        assert count.done == [True] * 3, count.done
 
         # Every pair: the mean of the win matrix with a 0.5 diagonal, so a
         # rate is 0.5 + (K q_i - sum q) / 2K with the bias folded out.
@@ -128,7 +116,6 @@ if __name__ == "__main__":
         assert all(abs(r - e) < 1e-9 for r, e in zip(rates, expected, strict=True)), (
             rates
         )
-        assert len(count.done) == 3 + 2 * 6 and all(count.done)
 
     asyncio.run(main())
-    print("[green]pairwise: schedule, folded preferences, win rates, requests[/green]")
+    print("[green]pairwise: schedule, folded preferences, win rates[/green]")

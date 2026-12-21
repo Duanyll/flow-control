@@ -19,15 +19,25 @@ from .actors import (
 )
 from .device import OpRejected, upload
 from .row import map_tensors
+from .telemetry import Label, active, detail
 
 
-def _checked(fn: Callable[..., Any]) -> Callable[..., Any]:
+def _checked(fn: Callable[..., Any], *, whole: bool = False) -> Callable[..., Any]:
+    name = getattr(fn, "__name__", type(fn).__name__)
+
     # A queued op (in particular a partial batch) may outlive a placement.
     def run(actor: Actor, /, *args: Any, **kwargs: Any) -> Any:
         try:
-            current().require(actor)
+            current().require(actor, whole=whole)
         except RuntimeError as error:
+            if whole:
+                # An ordered SPMD call cannot be rejected on just this rank.
+                raise
             raise OpRejected(str(error)) from error
+        if recorder := active.get():
+            window = recorder.device
+            with window.call(Label("op", actor.name, name), window.timing):
+                return fn(actor, *args, **kwargs)
         return fn(actor, *args, **kwargs)
 
     return run
@@ -59,11 +69,7 @@ def _spmd_tag(cls: type[Actor], method: FunctionType) -> str:
 def _spmd(fn: Callable[..., Any]) -> Callable[..., Any]:
     local = _local(fn)
 
-    def run(actor: Actor, /, *args: Any, **kwargs: Any) -> Any:
-        # A switch may have been ordered first. A failed check here is fatal,
-        # just like an exception inside the method.
-        current().require(actor, whole=True)
-        return fn(actor, *args, **kwargs)
+    run = _checked(fn, whole=True)
 
     @wraps(fn)
     async def call(actor: Actor, /, *args: Any, **kwargs: Any) -> Any:
@@ -142,7 +148,12 @@ class _Op:
         def decorate(
             fn: Callable[[A, M, list[I]], list[O]],
         ) -> Callable[[A, M, I], Coroutine[Any, Any, O]]:
+            @wraps(fn)
             def checked(actor: A, mode: M, items: list[I]) -> list[O]:
+                if recorder := active.get():
+                    recorder.device.stats[
+                        Label("op", actor.name, call.__name__)
+                    ].histograms["rows"].add(len(items))
                 results = fn(actor, mode, items)
                 if len(results) != len(items):
                     raise RuntimeError(
@@ -162,7 +173,9 @@ class _Op:
                 post = rt.queue.batches.get(key)
                 if post is None:
                     size = getattr(actor, limit) if isinstance(limit, str) else limit
-                    post = rt.queue.batched(partial(run, actor, mode), size)
+                    post = rt.queue.batched(
+                        partial(run, actor, mode), size, actor.name, call.__name__
+                    )
                     rt.queue.batches[key] = post
                 return await post(item)
 
@@ -239,7 +252,8 @@ async def dispatch(
         args = getattr(obj, inputs)(*args, **kwargs)
         kwargs = {}
     if dest == rt.world.rank:
-        return await execute(actor, obj, exported.__fc2_rpc__, args, kwargs)
+        with detail("local_rpc", actor.name, exported.__name__):
+            return await execute(actor, obj, exported.__fc2_rpc__, args, kwargs)
     payload = None
     if obj is not actor:
         cls = type(obj)

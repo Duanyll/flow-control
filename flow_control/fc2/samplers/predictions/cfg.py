@@ -66,7 +66,7 @@ class CfgPrediction(BasePrediction):
                         f"{self.type} needs negative conditions. Enable save_negative "
                         "on the processor."
                     )
-                other = row.without("negative") | row["negative"]
+                other = row.without("negative") | row["negative"].without("guidance")
             async with asyncio.TaskGroup() as tasks:
                 a = tasks.create_task(pos(row))
                 b = tasks.create_task(neg(other))
@@ -103,11 +103,17 @@ if __name__ == "__main__":
     # Per-token velocities: the guided token's norm is capped at the
     # conditional one's, and CFG++ moves the guidance by the step's kappa.
     async def velocity(row: Row, /, *, variant: str = "default") -> Tensor:
+        assert row["guidance"] == 0
         return row["prompt_embeds"] * row["sigma"]
 
     cond = torch.tensor([[[3.0, 4.0], [0.3, 0.4]]])
     neg = torch.tensor([[[0.0, 0.0], [0.6, 0.8]]])
-    row = Row(prompt_embeds=cond, negative={"prompt_embeds": neg}, sigma=1.0)
+    row = Row(
+        prompt_embeds=cond,
+        negative={"prompt_embeds": neg, "guidance": 9},
+        guidance=0,
+        sigma=1.0,
+    )
     guided = neg + 2.5 * (cond - neg)
     codec = TypeAdapter(PredictionField)
     plain = codec.validate_python(2.5)

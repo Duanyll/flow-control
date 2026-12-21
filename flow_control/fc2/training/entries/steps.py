@@ -4,6 +4,7 @@ import asyncio
 import math
 from collections import deque
 from collections.abc import AsyncIterator, Mapping
+from functools import partial
 from itertools import islice
 from typing import Literal, Self
 
@@ -16,7 +17,7 @@ from flow_control.fc2.observability import events
 from flow_control.fc2.observability.run import Run, observed
 from flow_control.fc2.processors import Processor
 from flow_control.fc2.rollouts import rollout_seed
-from flow_control.fc2.runtime import Actor, Entry, current, entry_registry
+from flow_control.fc2.runtime import Actor, Entry, current, entry_registry, span
 from flow_control.utils.logging import get_logger
 
 from ..checkpoint import Checkpoint, saves
@@ -112,7 +113,7 @@ class Steps(Entry):
 
         async with self.data.open() as data:
             if self.processor is not None:
-                data = data.map(self.processor.prepare_training_row)
+                data = data.map(partial(self.processor.prepare_row, training=True))
             if len(data) == 0:
                 raise ValueError("Training requires at least one row")
             plan = dict(
@@ -141,22 +142,23 @@ class Steps(Entry):
         async with saves(self.checkpoint, model, plan, self.steps) as save:
             async for epoch, indices, end_epoch in self._batches(data, step):
                 await events.step(step)
-                async with asyncio.TaskGroup() as tasks:
-                    rows = self._rows(tasks, data, indices)
-                    # FSDP averages across ranks. Use the true global count,
-                    # including when the last round has an empty rank.
-                    metrics = await dynamics.update(
-                        Update(
-                            rows,
-                            self.seed,
-                            epoch,
-                            world.size / len(indices),
-                            rounds=math.ceil(
-                                len(indices) / (self.micro_batch * world.size)
-                            ),
+                with span("update"):
+                    async with asyncio.TaskGroup() as tasks:
+                        rows = self._rows(tasks, data, indices)
+                        # FSDP averages across ranks. Use the true global count,
+                        # including when the last round has an empty rank.
+                        metrics = await dynamics.update(
+                            Update(
+                                rows,
+                                self.seed,
+                                epoch,
+                                world.size / len(indices),
+                                rounds=math.ceil(
+                                    len(indices) / (self.micro_batch * world.size)
+                                ),
+                            )
                         )
-                    )
-                    loss = metrics["loss"]
+                        loss = metrics["loss"]
                 step += 1
                 if end_epoch:
                     await model.update_epoch()

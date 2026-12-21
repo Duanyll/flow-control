@@ -196,8 +196,7 @@ class HiDreamO1DiT(DenseDiT):
         x0 = output.x_pred[:, start : start + x.shape[1]].float() * self.latent_scaling
         clamped = sigma[:1].clamp_min(self.sigma_eps)[:, None, None]
         velocity = (x[:1].float() - x0) / clamped
-        # Rows share a forward only when they are one and the same row.
-        return velocity.expand(len(rows), -1, -1)
+        return velocity
 
 
 @actor_registry.register("hidream_dev")

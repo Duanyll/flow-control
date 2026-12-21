@@ -8,7 +8,6 @@ import torch
 from torch import Tensor
 
 from flow_control.fc2.observability import events
-from flow_control.fc2.rewards.profile import reduce_reward_profiles
 from flow_control.fc2.rollouts import BaseRolloutProgram
 from flow_control.fc2.runtime import current
 from flow_control.utils.logging import get_logger
@@ -89,9 +88,7 @@ def report_ranking(
     """Every entry calls this with the same global columns once prompt batch
     `step` is ranked. `log_step` counts the optimizer updates before it.
 
-    `ranking.payloads` are the entries' reward profiles, so every entry
-    reduces the same `profile/reward/*`. `timings` are this rank's own
-    measurements of the batch.
+    `timings` are this rank's own measurements of the batch.
     """
     batch = ranking.batch
     metrics = {
@@ -107,7 +104,6 @@ def report_ranking(
         "rollout/trained_fraction": float((ranking.loss_weights > 0).float().mean()),
         # From every entry's rows, so an entry that returned none knows it too.
         "rollout/policy_lag": float(step - min(ranking.policy_versions)),
-        **reduce_reward_profiles(ranking.payloads),
     }
     events.metrics(log_step, metrics)
     events.metrics(log_step, timings, local=True)
@@ -193,7 +189,6 @@ if __name__ == "__main__":
 
     from rich import print
 
-    from flow_control.fc2.rewards.profile import RewardProfile
     from flow_control.fc2.rollouts import Advantages, RewardBatch
     from flow_control.fc2.runtime import Entry, Row, Runtime
 
@@ -256,8 +251,7 @@ if __name__ == "__main__":
                 )
                 for i in range(4)
             ]
-            profile = RewardProfile([0.0, 1.0], [2.0, 4.0])
-            ranking = await rank_rows(program, rows, profile.local_payload())
+            ranking = await rank_rows(program, rows)
             async with events.recording(_Seen()):
                 report_ranking(program, ranking, 3, 7, {"profile/t_s": 1.5})
                 report_update(4, 9, {"loss": 0.5, "probe/drift": 0.1}, 8)
@@ -267,8 +261,6 @@ if __name__ == "__main__":
             trained = float((combined > 0.3).float().mean())
             assert rollout["rollout/trained_fraction"] == trained
             assert rollout["rollout/policy_lag"] == 1.0
-            assert rollout["profile/reward/count"] == 2.0
-            assert rollout["profile/reward/max_in_flight"] == 2.0
             assert is_local and local == {"profile/t_s": 1.5}
             assert at == 8 and update == {"train/loss": 0.5, "probe/drift": 0.1}
             (record,) = rollout_records(program, ranking, 7)[3:]

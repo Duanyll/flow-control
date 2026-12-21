@@ -14,7 +14,7 @@ from flow_control.fc2.rewards import (
     component_weights,
     score_all,
 )
-from flow_control.fc2.runtime import Row
+from flow_control.fc2.runtime import Row, span
 
 from ..base import BaseRolloutProgram, SampleOne, rollout_seed
 
@@ -73,4 +73,5 @@ class CandidateRolloutProgram(BaseRolloutProgram):
 
 
 async def decoded(row: Row, processor: BaseProcessor) -> Row:
-    return row | await processor.decode_output(row["clean_latents"], row)
+    with span("decode"):
+        return row | await processor.decode_output(row["clean_latents"], row)
